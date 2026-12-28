@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from devpilot.repository.patches import (
     DEFAULT_PATCH_LIMITS,
+    CrossFileImpactReport,
+    PatchApplicationError,
     PatchApplyResult,
     PatchLimits,
     PatchValidationError,
@@ -17,6 +21,7 @@ from devpilot.repository.patches import (
     StaleProposalError,
     apply_proposed_changes,
     revalidate_proposed_change,
+    validate_python_syntax_ast,
 )
 
 
@@ -48,11 +53,19 @@ class PendingProposal:
     notes: tuple[str, ...]
     changes: tuple[ProposedFileChange, ...]
     created_at: datetime
+    proposal_fingerprint: str = ""
+    impact_report: Optional[CrossFileImpactReport] = None
+    context_limitations: tuple[str, ...] = ()
 
     @property
     def target_paths(self) -> tuple[str, ...]:
         """Return target relative paths covered by this proposal."""
         return tuple(change.relative_path for change in self.changes)
+
+    @property
+    def file_count(self) -> int:
+        """Return number of target files in this change set."""
+        return len(self.changes)
 
     @property
     def total_operations(self) -> int:
@@ -70,9 +83,55 @@ class PendingProposal:
         return sum(change.removed_lines for change in self.changes)
 
     @property
+    def total_original_bytes(self) -> int:
+        """Return aggregate original file sizes across all targets."""
+        return sum(change.integrity.size_bytes_before for change in self.changes)
+
+    @property
+    def total_proposed_bytes(self) -> int:
+        """Return aggregate proposed file sizes across all targets."""
+        return sum(len(change.proposed_bytes) for change in self.changes)
+
+    @property
     def expected_confirmation(self) -> str:
         """Return the exact confirmation phrase required to apply this proposal."""
         return f"APPLY {self.proposal_id}"
+
+
+def compute_proposal_fingerprint(
+    *,
+    proposal_id: str,
+    repo_root: Path,
+    summary: str,
+    notes: Sequence[str],
+    changes: Sequence[ProposedFileChange],
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint over the full proposal change set."""
+    canonical_payload = {
+        "proposal_id": proposal_id,
+        "repo_root": str(repo_root.resolve()),
+        "summary": summary,
+        "notes": list(notes),
+        "changes": [
+            {
+                "relative_path": change.relative_path,
+                "sha256_before": change.integrity.sha256_before,
+                "sha256_after": change.sha256_after,
+                "operations": [
+                    {
+                        "path": op.path,
+                        "old_text": op.old_text,
+                        "new_text": op.new_text,
+                        "reason": op.reason,
+                    }
+                    for op in change.operations
+                ],
+            }
+            for change in changes
+        ],
+    }
+    encoded = json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def generate_proposal_id() -> str:
@@ -144,6 +203,20 @@ class ProposalManager:
         normalized_input = user_confirmation.rstrip("\r\n")
         return normalized_input == pending.expected_confirmation
 
+    def verify_fingerprint(self, pending: PendingProposal) -> None:
+        """Verify the pending proposal matches its recorded deterministic fingerprint."""
+        expected = compute_proposal_fingerprint(
+            proposal_id=pending.proposal_id,
+            repo_root=pending.repo_root,
+            summary=pending.summary,
+            notes=pending.notes,
+            changes=pending.changes,
+        )
+        if not pending.proposal_fingerprint or pending.proposal_fingerprint != expected:
+            raise StaleProposalError(
+                f"Proposal '{pending.proposal_id}' fingerprint mismatch; proposal integrity could not be verified."
+            )
+
     def check_validation_status(
         self,
         *,
@@ -152,13 +225,15 @@ class ProposalManager:
         """Run read-only validation of the pending proposal against current disk state."""
         pending = self.require_pending()
         try:
+            self.verify_fingerprint(pending)
             for change in pending.changes:
                 revalidate_proposed_change(pending.repo_root, change, limits=limits)
+            validate_python_syntax_ast(pending.changes)
         except StaleProposalError as exc:
             return False, f"STALE: {exc}"
         except PatchValidationError as exc:
             return False, f"INVALID: {exc}"
-        return True, "Valid (unapplied; ready for explicit /apply)"
+        return True, f"Valid ({pending.file_count} file(s), unapplied; ready for explicit /apply)"
 
     def apply_pending(
         self,
@@ -176,13 +251,14 @@ class ProposalManager:
             )
 
         try:
+            self.verify_fingerprint(pending)
             result = apply_proposed_changes(
                 pending.repo_root,
                 pending.proposal_id,
                 pending.changes,
                 limits=limits,
             )
-        except StaleProposalError:
+        except (StaleProposalError, PatchApplicationError, KeyboardInterrupt):
             self._invalidated_ids.add(pending.proposal_id)
             self._pending = None
             raise
@@ -208,15 +284,29 @@ def build_pending_proposal(
     notes: tuple[str, ...],
     changes: tuple[ProposedFileChange, ...],
     proposal_id: Optional[str] = None,
+    impact_report: Optional[CrossFileImpactReport] = None,
+    context_limitations: tuple[str, ...] = (),
 ) -> PendingProposal:
-    """Construct a PendingProposal with UTC timestamp and fresh ID."""
+    """Construct a PendingProposal with UTC timestamp, fresh ID, and deterministic fingerprint."""
+    resolved_root = repo_root.resolve(strict=True)
+    effective_id = proposal_id or generate_proposal_id()
+    fingerprint = compute_proposal_fingerprint(
+        proposal_id=effective_id,
+        repo_root=resolved_root,
+        summary=summary,
+        notes=notes,
+        changes=changes,
+    )
     return PendingProposal(
-        proposal_id=proposal_id or generate_proposal_id(),
-        repo_root=repo_root.resolve(strict=True),
+        proposal_id=effective_id,
+        repo_root=resolved_root,
         model=model,
         instruction=instruction,
         summary=summary,
         notes=notes,
         changes=changes,
         created_at=datetime.now(timezone.utc),
+        proposal_fingerprint=fingerprint,
+        impact_report=impact_report,
+        context_limitations=context_limitations,
     )

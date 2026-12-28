@@ -17,7 +17,7 @@ from devpilot.core.proposals import PendingProposal
 from devpilot.providers.base import ChatMessage, ModelInfo
 from devpilot.repository.discovery import DiscoveryResult
 from devpilot.repository.git_ops import GitStatusSummary
-from devpilot.repository.patches import PatchApplyResult
+from devpilot.repository.patches import PatchApplyResult, format_changeset_diff
 from devpilot.repository.safety import RepositoryRoot
 from devpilot.repository.search import SearchResponse
 from devpilot.tools.registry import CheckRegistry
@@ -383,30 +383,52 @@ def render_edit_proposal_summary(console: Console, proposal: PendingProposal) ->
     body = Text()
     body.append("Proposal ID: ", style="bold")
     body.append(f"{sanitize_terminal_text(proposal.proposal_id)}\n", style="bold cyan")
+    if proposal.proposal_fingerprint:
+        body.append("Fingerprint: ", style="bold")
+        body.append(f"{sanitize_terminal_text(proposal.proposal_fingerprint[:16])}\n", style="dim")
     body.append("Status: ", style="bold")
     body.append("Pending approval (NOT applied — no files modified)\n", style="yellow")
     body.append("Model: ", style="bold")
     body.append(f"{sanitize_terminal_text(proposal.model)}\n")
-    body.append("Target file(s): ", style="bold")
+    body.append("Scope: ", style="bold")
     body.append(
-        f"{', '.join(sanitize_terminal_text(path) for path in proposal.target_paths)}\n",
-        style="cyan",
-    )
-    body.append("Changes: ", style="bold")
-    body.append(
-        f"{proposal.total_operations} operation(s), "
-        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines\n"
+        f"{proposal.file_count} file(s), {proposal.total_operations} operation(s), "
+        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines, "
+        f"{proposal.total_original_bytes} -> {proposal.total_proposed_bytes} bytes\n"
     )
     body.append("Summary: ", style="bold")
     body.append(f"{sanitize_terminal_text(proposal.summary)}\n")
 
+    body.append("Target files:\n", style="bold")
     for change in proposal.changes:
+        body.append(
+            f"  - {sanitize_terminal_text(change.relative_path)} "
+            f"(+{change.added_lines} / -{change.removed_lines}, "
+            f"{change.integrity.size_bytes_before} -> {len(change.proposed_bytes)} bytes)\n",
+            style="cyan",
+        )
         for idx, op in enumerate(change.operations, start=1):
             body.append(
-                f"  [{idx}] {sanitize_terminal_text(op.path)}: "
-                f"{sanitize_terminal_text(op.reason)}\n",
+                f"      [{idx}] {sanitize_terminal_text(op.reason)}\n",
                 style="dim",
             )
+
+    if proposal.impact_report is not None:
+        impact = proposal.impact_report
+        body.append("Syntax validation: ", style="bold")
+        body.append(f"{sanitize_terminal_text(impact.syntax_check.message)}\n")
+        if impact.referenced_unmodified_files:
+            body.append("Other files referencing searched symbols (unmodified): ", style="bold")
+            body.append(
+                ", ".join(sanitize_terminal_text(p) for p in impact.referenced_unmodified_files[:10])
+                + "\n",
+                style="yellow",
+            )
+        for lim in impact.limitations:
+            body.append(f"  * {sanitize_terminal_text(lim)}\n", style="dim")
+
+    for lim in proposal.context_limitations:
+        body.append(f"  * {sanitize_terminal_text(lim)}\n", style="dim")
 
     if proposal.notes:
         body.append("Notes:\n", style="bold")
@@ -417,7 +439,7 @@ def render_edit_proposal_summary(console: Console, proposal: PendingProposal) ->
     body.append("  /diff", style="cyan")
     body.append("  (preview full unified diff)\n")
     body.append(f"  /apply {sanitize_terminal_text(proposal.proposal_id)}", style="green")
-    body.append("  (explicit confirmation required)\n")
+    body.append("  (explicit confirmation required for all files)\n")
     body.append("  /discard", style="yellow")
     body.append("  (cancel without modifying files)")
 
@@ -431,10 +453,13 @@ def render_diff_preview(
     validation_ok: bool,
     validation_status: str,
 ) -> None:
-    """Render the locally generated unified diff safely without Rich markup injection."""
+    """Render the locally generated multi-file unified diff safely without Rich markup injection."""
     header = Text()
     header.append("Proposal ID: ", style="bold")
     header.append(f"{sanitize_terminal_text(proposal.proposal_id)}\n", style="bold cyan")
+    if proposal.proposal_fingerprint:
+        header.append("Fingerprint: ", style="bold")
+        header.append(f"{sanitize_terminal_text(proposal.proposal_fingerprint[:16])}\n", style="dim")
     header.append("Applied: ", style="bold")
     header.append("NO (preview only — no repository files have been modified)\n", style="yellow")
     header.append("Validation status: ", style="bold")
@@ -442,49 +467,79 @@ def render_diff_preview(
         f"{sanitize_terminal_text(validation_status)}\n",
         style="green" if validation_ok else "bold red",
     )
-    header.append("Target file(s): ", style="bold")
+    header.append("Scope: ", style="bold")
     header.append(
-        f"{', '.join(sanitize_terminal_text(path) for path in proposal.target_paths)}\n",
-        style="cyan",
-    )
-    header.append("Change counts: ", style="bold")
-    header.append(
-        f"{proposal.total_operations} operation(s), "
-        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines\n"
+        f"{proposal.file_count} file(s), {proposal.total_operations} operation(s), "
+        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines, "
+        f"{proposal.total_original_bytes} -> {proposal.total_proposed_bytes} bytes\n"
     )
     header.append("Summary: ", style="bold")
-    header.append(f"{sanitize_terminal_text(proposal.summary)}")
+    header.append(f"{sanitize_terminal_text(proposal.summary)}\n")
+
+    header.append("Per-file breakdown:\n", style="bold")
+    for change in proposal.changes:
+        header.append(
+            f"  - {sanitize_terminal_text(change.relative_path)}: "
+            f"+{change.added_lines} / -{change.removed_lines} lines, "
+            f"{change.integrity.size_bytes_before} -> {len(change.proposed_bytes)} bytes\n",
+            style="cyan",
+        )
+
+    if proposal.impact_report is not None:
+        impact = proposal.impact_report
+        header.append("Syntax validation: ", style="bold")
+        header.append(f"{sanitize_terminal_text(impact.syntax_check.message)}\n")
+        if impact.referenced_unmodified_files:
+            header.append("Other files referencing searched symbols (unmodified): ", style="bold")
+            header.append(
+                ", ".join(sanitize_terminal_text(p) for p in impact.referenced_unmodified_files[:10])
+                + "\n",
+                style="yellow",
+            )
+        for lim in impact.limitations:
+            header.append(f"  * {sanitize_terminal_text(lim)}\n", style="dim")
+
+    for lim in proposal.context_limitations:
+        header.append(f"  * {sanitize_terminal_text(lim)}\n", style="dim")
 
     console.print(Panel(header, title="[bold]Pending Diff Preview (Not Applied)[/bold]", expand=False))
 
-    for change in proposal.changes:
-        safe_diff = sanitize_terminal_text(change.unified_diff)
-        if not safe_diff:
-            render_info(
-                console,
-                f"No textual diff generated for {sanitize_terminal_text(change.relative_path)}.",
-            )
-            continue
+    if not validation_ok:
+        render_error(
+            console,
+            "Proposal validation failed; this proposal is NOT ready for application and will be rejected by /apply.",
+        )
 
-        for raw_line in safe_diff.splitlines():
-            line_text = Text()
-            if raw_line.startswith("+++") or raw_line.startswith("---"):
-                line_text.append(raw_line, style="bold")
-            elif raw_line.startswith("@@"):
-                line_text.append(raw_line, style="cyan")
-            elif raw_line.startswith("+"):
-                line_text.append(raw_line, style="green")
-            elif raw_line.startswith("-"):
-                line_text.append(raw_line, style="red")
-            else:
-                line_text.append(raw_line)
-            console.print(line_text)
+    combined_diff, diff_truncated, affected_files = format_changeset_diff(proposal.changes)
+    safe_diff = sanitize_terminal_text(combined_diff)
+    if not safe_diff:
+        render_info(console, "No textual diff generated for this proposal.")
+        return
 
-        if change.diff_truncated:
-            render_info(
-                console,
-                "Warning: Diff preview was truncated to safety bounds; not all diff lines are shown.",
-            )
+    for raw_line in safe_diff.splitlines():
+        line_text = Text()
+        if raw_line.startswith("+++") or raw_line.startswith("---"):
+            line_text.append(raw_line, style="bold")
+        elif raw_line.startswith("@@"):
+            line_text.append(raw_line, style="cyan")
+        elif raw_line.startswith("+"):
+            line_text.append(raw_line, style="green")
+        elif raw_line.startswith("-"):
+            line_text.append(raw_line, style="red")
+        else:
+            line_text.append(raw_line)
+        console.print(line_text)
+
+    if diff_truncated:
+        affected_note = (
+            f" Affected/omitted files: {', '.join(sanitize_terminal_text(f) for f in affected_files)}."
+            if affected_files
+            else ""
+        )
+        render_info(
+            console,
+            "Warning: Diff preview is incomplete because safety bounds were reached." + affected_note,
+        )
 
 
 def render_apply_confirmation_summary(console: Console, proposal: PendingProposal) -> None:
@@ -492,18 +547,32 @@ def render_apply_confirmation_summary(console: Console, proposal: PendingProposa
     body = Text()
     body.append("Proposal ID: ", style="bold")
     body.append(f"{sanitize_terminal_text(proposal.proposal_id)}\n", style="bold cyan")
-    body.append("Target file(s): ", style="bold")
-    body.append(
-        f"{', '.join(sanitize_terminal_text(path) for path in proposal.target_paths)}\n",
-        style="cyan",
-    )
-    body.append("Changes: ", style="bold")
+    if proposal.proposal_fingerprint:
+        body.append("Fingerprint: ", style="bold")
+        body.append(f"{sanitize_terminal_text(proposal.proposal_fingerprint[:16])}\n", style="dim")
+    body.append("Target files (", style="bold")
+    body.append(f"{proposal.file_count} file(s)", style="bold")
+    body.append("):\n", style="bold")
+    for change in proposal.changes:
+        body.append(
+            f"  - {sanitize_terminal_text(change.relative_path)} "
+            f"(+{change.added_lines} / -{change.removed_lines} lines)\n",
+            style="cyan",
+        )
+    body.append("Aggregate changes: ", style="bold")
     body.append(
         f"{proposal.total_operations} operation(s), "
-        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines\n"
+        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines, "
+        f"{proposal.total_original_bytes} -> {proposal.total_proposed_bytes} bytes\n"
     )
     body.append("Summary: ", style="bold")
     body.append(f"{sanitize_terminal_text(proposal.summary)}\n")
+    if proposal.file_count > 1:
+        body.append(
+            "Notice: This confirmation applies to ALL listed existing files as one change set "
+            "(best-effort reverse-order rollback on failure; not a globally atomic OS commit).\n",
+            style="yellow",
+        )
     body.append("Required confirmation: ", style="bold")
     body.append(f"APPLY {sanitize_terminal_text(proposal.proposal_id)}", style="bold yellow")
 
@@ -514,15 +583,26 @@ def render_apply_result(console: Console, result: PatchApplyResult) -> None:
     """Render verified post-write application results and manual next steps."""
     body = Text()
     body.append("Applied Proposal: ", style="bold")
-    body.append(f"{sanitize_terminal_text(result.proposal_id)}\n", style="bold green")
+    body.append(f"{sanitize_terminal_text(result.proposal_id)} ({len(result.outcomes)} file(s))\n", style="bold green")
     for outcome in result.outcomes:
         body.append("Modified file: ", style="bold")
         body.append(f"{sanitize_terminal_text(outcome.relative_path)}\n", style="cyan")
-        body.append("Line delta: ", style="bold")
+        body.append("  Line delta: ", style="bold")
         body.append(f"+{outcome.added_lines} / -{outcome.removed_lines} lines | ")
         body.append(f"Size: {outcome.size_bytes_after} bytes\n")
-        body.append("SHA-256 verified: ", style="bold")
+        body.append("  SHA-256 verified: ", style="bold")
         body.append(f"{outcome.sha256_before[:12]} -> {outcome.sha256_after[:12]}\n", style="dim")
+
+    if result.leftover_temp_files:
+        body.append(
+            "\nWarning: Leftover temporary file(s) could not be removed automatically "
+            "(delete manually): ",
+            style="bold red",
+        )
+        body.append(
+            f"{', '.join(sanitize_terminal_text(p) for p in result.leftover_temp_files)}\n",
+            style="red",
+        )
 
     body.append(
         "\nVerification: No checks or Git commands were run automatically. "

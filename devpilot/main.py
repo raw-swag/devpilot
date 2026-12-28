@@ -18,6 +18,7 @@ from devpilot.agents import (
 )
 from devpilot.config import (
     ConfigurationError,
+    DEFAULT_EDIT_TIMEOUT_SECONDS,
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
     load_settings,
 )
@@ -32,7 +33,7 @@ from devpilot.core import (
     parse_repo_subcommand,
     parse_slash_command,
 )
-from devpilot.providers import AMDTokenLabProvider, ProviderError
+from devpilot.providers import AMDTokenLabProvider, ProviderError, ProviderTimeoutError
 from devpilot.repository import (
     PatchApplicationError,
     PatchValidationError,
@@ -344,6 +345,8 @@ def _handle_edit_command(
     arg: Optional[str],
     session: ChatSession,
     repo_root: Optional[RepositoryRoot],
+    *,
+    edit_timeout: float = DEFAULT_EDIT_TIMEOUT_SECONDS,
 ) -> None:
     """Generate and locally validate a structured edit proposal without writing files."""
     if session.repo_service is None or repo_root is None:
@@ -371,6 +374,7 @@ def _handle_edit_command(
                 session.repo_service,
                 model=session.active_model,
                 instruction=arg,
+                timeout=edit_timeout,
             )
     except EmptyEditProposalError as exc:
         render_info(
@@ -382,6 +386,15 @@ def _handle_edit_command(
             line = Text("  - ")
             line.append(sanitize_terminal_text(note))
             console.print(line)
+        return
+    except ProviderTimeoutError as exc:
+        render_error(
+            error_console,
+            f"{sanitize_terminal_text(str(exc))} "
+            f"(edit timeout: {edit_timeout:.1f}s via AMD_EDIT_TIMEOUT). "
+            "Proposal generation did not complete; no proposal was created and no files were modified. "
+            "Try narrowing the instruction or increasing AMD_EDIT_TIMEOUT (max 300s).",
+        )
         return
     except (PatchValidationError, ProviderError, RepositoryError, ValueError) as exc:
         render_error(error_console, sanitize_terminal_text(str(exc)))
@@ -463,13 +476,27 @@ def _handle_apply_command(
 
     try:
         result = session.proposal_manager.apply_pending(pending.proposal_id, confirmation)
+    except KeyboardInterrupt:
+        console.print()
+        render_error(
+            error_console,
+            "Apply interrupted; pending proposal has been invalidated. "
+            "Inspect repository files before retrying.",
+        )
+        return
     except ProposalConfirmationError as exc:
         render_info(console, sanitize_terminal_text(str(exc)))
         return
     except StaleProposalError as exc:
+        leftover_note = (
+            f" Leftover temporary file(s) could not be removed (delete manually): "
+            f"{', '.join(sanitize_terminal_text(p) for p in exc.leftover_temp_files)}."
+            if exc.leftover_temp_files
+            else ""
+        )
         render_error(
             error_console,
-            f"{sanitize_terminal_text(str(exc))} "
+            f"{sanitize_terminal_text(str(exc))}{leftover_note} "
             "Pending proposal has been invalidated; run /edit to generate a fresh proposal.",
         )
         return
@@ -478,17 +505,33 @@ def _handle_apply_command(
         return
     except PatchApplicationError as exc:
         changed = ", ".join(exc.changed_files) if exc.changed_files else "none"
-        if exc.rollback_attempted:
+        restored = ", ".join(exc.restored_files) if exc.restored_files else "none"
+        uncertain = ", ".join(exc.uncertain_files) if exc.uncertain_files else "none"
+        if exc.status == "interrupted_before_write" and not exc.uncertain_files:
+            rb_note = "Interrupted before modifying any original files."
+        elif exc.status == "aborted_before_write" and not exc.uncertain_files:
+            rb_note = "Aborted before modifying any original files."
+        elif exc.rollback_succeeded and not exc.uncertain_files:
+            prefix = "Interrupted after replacement began; " if exc.interrupted else ""
             rb_note = (
-                "Rollback succeeded and restored original file contents."
-                if exc.rollback_succeeded
-                else "Rollback failed or could not be verified; inspect files manually."
+                f"{prefix}reverse-order rollback restored and verified original hashes for: {restored}."
             )
         else:
-            rb_note = "Original files were not modified."
+            prefix = "Interrupted after replacement began; " if exc.interrupted else ""
+            rb_note = (
+                f"{prefix}recovery was INCOMPLETE. Restored & verified: {restored}. "
+                f"Uncertain files (not overwritten or rollback failed — inspect manually): {uncertain}."
+            )
+        leftover_note = (
+            f" Leftover temporary files that could not be removed (delete manually): "
+            f"{', '.join(sanitize_terminal_text(p) for p in exc.leftover_temp_files)}."
+            if exc.leftover_temp_files
+            else ""
+        )
         render_error(
             error_console,
-            f"{sanitize_terminal_text(str(exc))} Affected files: {changed}. {rb_note}",
+            f"{sanitize_terminal_text(str(exc))} Replaced/changed by transaction: {changed}. "
+            f"{rb_note}{leftover_note} Pending proposal has been invalidated.",
         )
         return
 
@@ -519,6 +562,7 @@ def _handle_slash_command(
     *,
     stream: bool = True,
     review_timeout: float = DEFAULT_REVIEW_TIMEOUT_SECONDS,
+    edit_timeout: float = DEFAULT_EDIT_TIMEOUT_SECONDS,
 ) -> bool:
     """Execute a terminal slash command. Return False when the session should exit."""
     if command.name in {"/exit", "/quit"}:
@@ -564,7 +608,7 @@ def _handle_slash_command(
         return True
 
     if command.name == "/edit":
-        _handle_edit_command(command.arg, session, repo_root)
+        _handle_edit_command(command.arg, session, repo_root, edit_timeout=edit_timeout)
         return True
 
     if command.name == "/diff":
@@ -690,6 +734,7 @@ def chat(
                 check_registry=check_registry,
                 stream=stream,
                 review_timeout=settings.amd_review_timeout,
+                edit_timeout=settings.amd_edit_timeout,
             )
             if not should_continue:
                 break

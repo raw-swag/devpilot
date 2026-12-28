@@ -314,6 +314,10 @@ class TestAMDTokenLabProvider(unittest.TestCase):
             provider.chat_completion([{"role": "user", "content": "review"}], timeout=90.0)
         self.assertIn("90.0s", str(ctx.exception))
 
+        with self.assertRaises(ProviderTimeoutError) as edit_ctx:
+            provider.chat_completion([{"role": "user", "content": "edit"}], timeout=120.0)
+        self.assertIn("120.0s", str(edit_ctx.exception))
+
         for bad_timeout in (0.0, -5.0, float("nan"), float("inf"), 500.0):
             with self.assertRaises(ValueError):
                 provider.chat_completion([{"role": "user", "content": "hi"}], timeout=bad_timeout)

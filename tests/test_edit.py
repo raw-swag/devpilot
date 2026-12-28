@@ -13,6 +13,7 @@ from devpilot.agents.edit import (
     EditProposalParseError,
     EmptyEditProposalError,
     build_edit_messages,
+    gather_edit_context,
     generate_edit_proposal,
     parse_edit_proposal_response,
 )
@@ -23,7 +24,7 @@ from devpilot.providers import (
     ProviderRateLimitError,
     ProviderTimeoutError,
 )
-from devpilot.repository import RepositoryContextService
+from devpilot.repository import RepositoryContextService, RepositoryError, RepositoryLimits
 from devpilot.repository.patches import PatchLimits, PatchValidationError
 
 
@@ -247,6 +248,195 @@ class TestEditProposalGenerator(unittest.TestCase):
 
             self.assertEqual((root / ".env").read_text(encoding="utf-8"), "AMD_TOKEN=secret\n")
             self.assertEqual(target.read_text(encoding="utf-8"), "x = 1\n")
+
+    def test_multi_file_proposal_context_unseen_file_rejection_and_failed_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "tests").mkdir()
+            (root / "helper.py").write_bytes(b"def old_name():\n    return 1\n")
+            (root / "caller.py").write_bytes(b"from helper import old_name\nVAL = old_name()\n")
+            (root / "tests" / "test_helper.py").write_bytes(
+                b"from helper import old_name\n\ndef test_it():\n    assert old_name() == 1\n"
+            )
+            (root / "unrelated.py").write_bytes(b"OTHER = 42\n")
+            (root / ".env").write_bytes(b"AMD_TOKEN=topsecret\n")
+
+            service = RepositoryContextService(root)
+            ctx = gather_edit_context(service, "Rename old_name to new_name across helper and tests")
+            formatted = ctx.format_for_prompt()
+
+            self.assertIn("helper.py", ctx.supplied_paths)
+            self.assertIn("caller.py", ctx.supplied_paths)
+            self.assertIn("tests/test_helper.py", ctx.supplied_paths)
+            self.assertNotIn(".env", ctx.supplied_paths)
+            self.assertNotIn("topsecret", formatted)
+            self.assertIn("=== BEGIN FILE: helper.py", formatted)
+
+            provider = MagicMock()
+            provider.chat_completion.return_value = ChatResponse(
+                model="Qwen4-35B-A3B",
+                content=json.dumps(
+                    {
+                        "summary": "Rename old_name to new_name across helper, caller, and test",
+                        "operations": [
+                            {
+                                "path": "helper.py",
+                                "old_text": "def old_name():",
+                                "new_text": "def new_name():",
+                                "reason": "Rename definition",
+                            },
+                            {
+                                "path": "caller.py",
+                                "old_text": "from helper import old_name\nVAL = old_name()",
+                                "new_text": "from helper import new_name\nVAL = new_name()",
+                                "reason": "Update caller",
+                            },
+                            {
+                                "path": "tests/test_helper.py",
+                                "old_text": "from helper import old_name\n\ndef test_it():\n    assert old_name() == 1",
+                                "new_text": "from helper import new_name\n\ndef test_it():\n    assert new_name() == 1",
+                                "reason": "Update test",
+                            },
+                        ],
+                        "notes": ["Literal search inspected local references only."],
+                    }
+                ),
+            )
+            proposal = generate_edit_proposal(
+                provider,
+                service,
+                model="Qwen4-35B-A3B",
+                instruction="Rename old_name to new_name",
+            )
+            self.assertEqual(proposal.file_count, 3)
+            self.assertEqual(
+                proposal.target_paths,
+                ("helper.py", "caller.py", "tests/test_helper.py"),
+            )
+            self.assertIsNotNone(proposal.impact_report)
+            self.assertTrue(proposal.impact_report.syntax_check.passed)
+
+            # Model proposing an edit to an unseen file must be rejected locally.
+            provider.chat_completion.return_value = ChatResponse(
+                model="Qwen4-35B-A3B",
+                content=json.dumps(
+                    {
+                        "summary": "Edit unseen file",
+                        "operations": [
+                            {
+                                "path": "unrelated.py",
+                                "old_text": "OTHER = 42",
+                                "new_text": "OTHER = 99",
+                                "reason": "Unrequested",
+                            }
+                        ],
+                    }
+                ),
+            )
+            with self.assertRaises(PatchValidationError) as unseen_exc:
+                generate_edit_proposal(
+                    provider,
+                    service,
+                    model="Qwen4-35B-A3B",
+                    instruction="Rename old_name",
+                )
+            self.assertIn("unseen file", str(unseen_exc.exception))
+
+            # Tight context budget truncates visibly.
+            tight_service = RepositoryContextService(
+                root,
+                limits=RepositoryLimits(max_total_context_chars=120),
+            )
+            tight_ctx = gather_edit_context(tight_service, "Rename old_name")
+            self.assertTrue(tight_ctx.truncated)
+
+            # Failed candidate read must not silently produce an empty valid context.
+            from unittest.mock import patch
+
+            with patch(
+                "devpilot.agents.edit.read_source_excerpt",
+                side_effect=RepositoryError("disk read failed"),
+            ):
+                with self.assertRaises(PatchValidationError):
+                    gather_edit_context(service, "Rename old_name")
+
+    def test_edit_timeout_propagation_validation_and_explicit_target_priority(self) -> None:
+        from devpilot.config import DEFAULT_EDIT_TIMEOUT_SECONDS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "docs").mkdir()
+            # Long README + short architecture doc + noisy Python file matching generic words.
+            (root / "README.md").write_bytes(
+                ("# Overview\n" + ("background line\n" * 60) + "APPLY confirmation rule.\n").encode("utf-8")
+            )
+            (root / "docs" / "architecture.md").write_bytes(
+                b"# Architecture\nModule details.\n"
+            )
+            (root / "noise.py").write_bytes(
+                b"# proposal APPLY confirmation multi-file change set\n" * 5
+            )
+
+            service = RepositoryContextService(root)
+            instruction = (
+                "Add a sentence to README.md and docs/architecture.md about APPLY confirmation."
+            )
+            ctx = gather_edit_context(service, instruction)
+            self.assertIn("README.md", ctx.supplied_paths)
+            self.assertIn("docs/architecture.md", ctx.supplied_paths)
+
+            provider = MagicMock()
+            provider.chat_completion.return_value = ChatResponse(
+                model="Qwen4-35B-A3B",
+                content=json.dumps(
+                    {
+                        "summary": "Update docs",
+                        "operations": [
+                            {
+                                "path": "docs/architecture.md",
+                                "old_text": "Module details.",
+                                "new_text": "Module details.\nOne APPLY confirms all.",
+                                "reason": "Document confirmation",
+                            }
+                        ],
+                    }
+                ),
+            )
+
+            # Default edit timeout is 120.0s (not None / 30.0s).
+            generate_edit_proposal(
+                provider,
+                service,
+                model="Qwen4-35B-A3B",
+                instruction=instruction,
+            )
+            self.assertEqual(
+                provider.chat_completion.call_args.kwargs["timeout"],
+                DEFAULT_EDIT_TIMEOUT_SECONDS,
+            )
+
+            # Explicit edit timeout forwards cleanly.
+            generate_edit_proposal(
+                provider,
+                service,
+                model="Qwen4-35B-A3B",
+                instruction=instruction,
+                timeout=180.0,
+            )
+            self.assertEqual(
+                provider.chat_completion.call_args.kwargs["timeout"],
+                180.0,
+            )
+
+            for bad_timeout in (0.0, -1.0, float("inf"), float("nan"), 301.0, True):
+                with self.assertRaises(ValueError):
+                    generate_edit_proposal(
+                        provider,
+                        service,
+                        model="Qwen4-35B-A3B",
+                        instruction=instruction,
+                        timeout=bad_timeout,  # type: ignore[arg-type]
+                    )
 
 
 if __name__ == "__main__":

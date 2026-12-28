@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from devpilot.core.proposals import (
     ProposalConfirmationError,
@@ -15,7 +17,9 @@ from devpilot.core.proposals import (
 )
 from devpilot.repository.patches import (
     EditOperation,
+    PatchApplicationError,
     StaleProposalError,
+    build_changeset_changes,
     build_proposed_file_change,
 )
 
@@ -112,6 +116,96 @@ class TestProposalLifecycle(unittest.TestCase):
 
             self.assertFalse(manager.has_pending)
             self.assertEqual(target.read_text(encoding="utf-8"), "x = 100\n")
+
+    def test_multi_file_fingerprint_binding_and_whole_set_staleness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"a = 1\n")
+            (root / "b.py").write_bytes(b"b = 1\n")
+
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("a.py", "a = 1", "a = 2", "Edit a"),
+                    EditOperation("b.py", "b = 1", "b = 2", "Edit b"),
+                ],
+            )
+            prop = build_pending_proposal(
+                repo_root=root,
+                model="Qwen4-35B-A3B",
+                instruction="Update a and b",
+                summary="Coordinated update",
+                notes=(),
+                changes=changes,
+                proposal_id="multifp1",
+            )
+            self.assertTrue(prop.proposal_fingerprint)
+            self.assertEqual(prop.file_count, 2)
+
+            manager = ProposalManager()
+            # Tampering with summary after fingerprint creation fails validation.
+            tampered = replace(prop, summary="Tampered summary")
+            manager.set_pending(tampered)
+            ok, status = manager.check_validation_status()
+            self.assertFalse(ok)
+            self.assertIn("fingerprint mismatch", status)
+            with self.assertRaises(StaleProposalError):
+                manager.apply_pending("multifp1", "APPLY multifp1")
+            self.assertFalse(manager.has_pending)
+            self.assertEqual((root / "a.py").read_bytes(), b"a = 1\n")
+            self.assertEqual((root / "b.py").read_bytes(), b"b = 1\n")
+
+            # Modifying just one file in a multi-file proposal invalidates the whole set.
+            prop2 = build_pending_proposal(
+                repo_root=root,
+                model="Qwen4-35B-A3B",
+                instruction="Update a and b",
+                summary="Coordinated update",
+                notes=(),
+                changes=changes,
+                proposal_id="multifp2",
+            )
+            manager.set_pending(prop2)
+            (root / "b.py").write_bytes(b"b = 999\n")
+            with self.assertRaises(StaleProposalError):
+                manager.apply_pending("multifp2", "APPLY multifp2")
+            self.assertFalse(manager.has_pending)
+            self.assertEqual((root / "a.py").read_bytes(), b"a = 1\n")
+            self.assertEqual((root / "b.py").read_bytes(), b"b = 999\n")
+
+    def test_interrupted_apply_invalidates_pending_proposal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"a = 1\n")
+            (root / "b.py").write_bytes(b"b = 1\n")
+
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("a.py", "a = 1", "a = 2", "Edit a"),
+                    EditOperation("b.py", "b = 1", "b = 2", "Edit b"),
+                ],
+            )
+            prop = build_pending_proposal(
+                repo_root=root,
+                model="Qwen4-35B-A3B",
+                instruction="Update a and b",
+                summary="Coordinated update",
+                notes=(),
+                changes=changes,
+                proposal_id="intrprop1",
+            )
+            manager = ProposalManager()
+            manager.set_pending(prop)
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    manager.apply_pending("intrprop1", "APPLY intrprop1")
+
+            self.assertTrue(ctx.exception.interrupted)
+            self.assertFalse(manager.has_pending)
+            with self.assertRaises(ProposalNotFoundError):
+                manager.apply_pending("intrprop1", "APPLY intrprop1")
 
 
 if __name__ == "__main__":

@@ -606,6 +606,208 @@ class TestCLI(unittest.TestCase):
             self.assertIn("invalidated", result.output)
             self.assertEqual(target.read_text(encoding="utf-8"), "VAL = 999\n")
 
+    def test_chat_multi_file_edit_diff_apply_and_rollback_cli_workflow(self) -> None:
+        secret = "cli-secret-token-123"
+        mock_settings = Settings(amd_token=secret, amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.return_value = ChatResponse(
+            model="Qwen4-35B-A3B",
+            content=json.dumps(
+                {
+                    "summary": "Rename compute_val to calc_val",
+                    "operations": [
+                        {
+                            "path": "helper.py",
+                            "old_text": "def compute_val():",
+                            "new_text": "def calc_val():",
+                            "reason": "Rename helper",
+                        },
+                        {
+                            "path": "caller.py",
+                            "old_text": "from helper import compute_val\nRES = compute_val()",
+                            "new_text": "from helper import calc_val\nRES = calc_val()",
+                            "reason": "Update caller",
+                        },
+                    ],
+                    "notes": ["Bounded local references checked."],
+                }
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "helper.py").write_bytes(b"def compute_val():\n    return 5\n")
+            (root / "caller.py").write_bytes(b"from helper import compute_val\nRES = compute_val()\n")
+            (root / "untouched.py").write_bytes(b"KEEP = 1\n")
+
+            scripted = "\n".join(
+                [
+                    "/edit Rename compute_val to calc_val",
+                    "/diff",
+                    "/apply mfprop01",
+                    "APPLY mfprop01",
+                    "/exit",
+                ]
+            ) + "\n"
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch("devpilot.core.proposals.generate_proposal_id", return_value="mfprop01"),
+                patch("devpilot.main.run_allowlisted_check") as mock_check,
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input=scripted,
+                )
+
+            normalized = " ".join(result.output.split())
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("2 file(s), 2 operation(s)", normalized)
+            self.assertIn("helper.py", normalized)
+            self.assertIn("caller.py", normalized)
+            self.assertIn("ALL listed existing files", normalized)
+            self.assertIn("Applied Proposal: mfprop01 (2 file(s))", normalized)
+            self.assertNotIn(secret, result.output)
+            self.assertEqual((root / "helper.py").read_bytes(), b"def calc_val():\n    return 5\n")
+            self.assertEqual(
+                (root / "caller.py").read_bytes(),
+                b"from helper import calc_val\nRES = calc_val()\n",
+            )
+            self.assertEqual((root / "untouched.py").read_bytes(), b"KEEP = 1\n")
+            mock_check.assert_not_called()
+
+    def test_chat_edit_timeout_uses_amd_edit_timeout_and_keeps_chat_at_default(self) -> None:
+        secret = "cli-secret-token-123"
+        mock_settings = Settings(
+            amd_token=secret,
+            amd_model="Qwen4-35B-A3B",
+            amd_review_timeout=90.0,
+            amd_edit_timeout=150.0,
+        )
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.side_effect = [
+            ProviderTimeoutError("Request timed out after 150.0s during chat completion."),
+            ChatResponse(model="Qwen4-35B-A3B", content="Normal chat reply."),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            target = root / "app.py"
+            target.write_bytes(b"VAL = 1\n")
+
+            scripted = "\n".join(
+                [
+                    "/edit Update VAL in app.py",
+                    "/diff",
+                    "Normal question",
+                    "/exit",
+                ]
+            ) + "\n"
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--no-stream", "--repo", str(root)],
+                    input=scripted,
+                )
+
+            normalized = " ".join(result.output.split())
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("150.0s", normalized)
+            self.assertIn("AMD_EDIT_TIMEOUT", normalized)
+            self.assertIn("No pending edit proposal", normalized)
+            self.assertIn("Normal chat reply.", normalized)
+            self.assertNotIn(secret, result.output)
+            self.assertEqual(target.read_bytes(), b"VAL = 1\n")
+
+            # First call (/edit) passed explicit timeout=150.0; second call (normal chat) did not.
+            edit_call_kwargs = mock_provider.chat_completion.call_args_list[0].kwargs
+            chat_call_kwargs = mock_provider.chat_completion.call_args_list[1].kwargs
+            self.assertEqual(edit_call_kwargs["timeout"], 150.0)
+            self.assertNotIn("timeout", chat_call_kwargs)
+
+    def test_chat_apply_interrupted_reports_recovery_leftovers_and_invalidates_proposal(self) -> None:
+        secret = "cli-secret-token-123"
+        mock_settings = Settings(amd_token=secret, amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.return_value = ChatResponse(
+            model="Qwen4-35B-A3B",
+            content=json.dumps(
+                {
+                    "summary": "Update one and two",
+                    "operations": [
+                        {
+                            "path": "one.py",
+                            "old_text": "v1 = 1",
+                            "new_text": "v1 = 2",
+                            "reason": "Edit 1",
+                        },
+                        {
+                            "path": "two.py",
+                            "old_text": "v2 = 1",
+                            "new_text": "v2 = 2",
+                            "reason": "Edit 2",
+                        },
+                    ],
+                }
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+
+            import os as _os
+
+            orig_replace = _os.replace
+            calls = 0
+
+            def interrupt_on_second(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise KeyboardInterrupt
+                return orig_replace(src_path, dst_path)
+
+            scripted = "\n".join(
+                [
+                    "/edit Update one and two",
+                    "/apply intrcli1",
+                    "APPLY intrcli1",
+                    "/diff",
+                    "/exit",
+                ]
+            ) + "\n"
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch("devpilot.core.proposals.generate_proposal_id", return_value="intrcli1"),
+                patch("devpilot.repository.patches.os.replace", side_effect=interrupt_on_second),
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input=scripted,
+                )
+
+            normalized = " ".join(result.output.split())
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("Interrupted after replacement began", normalized)
+            self.assertIn("one.py", normalized)
+            self.assertIn("Pending proposal has been invalidated", normalized)
+            self.assertIn("No pending edit proposal", normalized)
+            self.assertNotIn("Traceback", result.output)
+            self.assertNotIn(secret, result.output)
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 1\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 1\n")
+
 
 if __name__ == "__main__":
     unittest.main()

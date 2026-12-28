@@ -17,6 +17,7 @@ from devpilot.repository.patches import (
     DEFAULT_PATCH_LIMITS,
     DISALLOWED_MANIFEST_FILENAMES,
     EDIT_ALLOWED_EXTENSIONS,
+    CrossFileImpactReport,
     EditOperation,
     FileApplyOutcome,
     FileIntegrity,
@@ -26,13 +27,18 @@ from devpilot.repository.patches import (
     PatchValidationError,
     ProposedFileChange,
     StaleProposalError,
+    SyntaxCheckResult,
+    analyze_cross_file_references,
     apply_proposed_changes,
+    build_changeset_changes,
     build_proposed_file_change,
+    format_changeset_diff,
     generate_local_unified_diff,
     is_edit_allowed_path,
     normalize_relative_edit_path,
     revalidate_proposed_change,
     validate_editable_file,
+    validate_python_syntax_ast,
 )
 from devpilot.repository.safety import (
     RepositoryError,
@@ -44,6 +50,7 @@ from devpilot.repository.safety import (
 from devpilot.repository.search import SearchResponse, SearchResult, search_repository
 
 __all__ = [
+    "CrossFileImpactReport",
     "DEFAULT_LIMITS",
     "DEFAULT_PATCH_LIMITS",
     "DISALLOWED_MANIFEST_FILENAMES",
@@ -68,9 +75,13 @@ __all__ = [
     "SearchResponse",
     "SearchResult",
     "StaleProposalError",
+    "SyntaxCheckResult",
+    "analyze_cross_file_references",
     "apply_proposed_changes",
+    "build_changeset_changes",
     "build_proposed_file_change",
     "discover_files",
+    "format_changeset_diff",
     "generate_local_unified_diff",
     "inspect_git_status",
     "is_edit_allowed_path",
@@ -82,4 +93,5 @@ __all__ = [
     "revalidate_proposed_change",
     "search_repository",
     "validate_editable_file",
+    "validate_python_syntax_ast",
 ]

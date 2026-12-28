@@ -22,6 +22,7 @@ from devpilot.core.proposals import (
     ProposalManager,
     ProposalNotFoundError,
     build_pending_proposal,
+    compute_proposal_fingerprint,
     generate_proposal_id,
 )
 
@@ -39,6 +40,7 @@ __all__ = [
     "ProposalNotFoundError",
     "SlashCommand",
     "build_pending_proposal",
+    "compute_proposal_fingerprint",
     "generate_proposal_id",
     "parse_repo_subcommand",
     "parse_slash_command",

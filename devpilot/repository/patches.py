@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass
@@ -24,6 +26,7 @@ from devpilot.repository.safety import (
     matches_gitignore,
     resolve_repo_path,
 )
+from devpilot.repository.search import search_repository
 
 EDIT_ALLOWED_EXTENSIONS = frozenset(
     {
@@ -71,6 +74,15 @@ class PatchValidationError(RepositoryError):
 class StaleProposalError(PatchValidationError):
     """Raised when a target file changed on disk after the proposal was created."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        leftover_temp_files: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.leftover_temp_files = leftover_temp_files
+
 
 class PatchApplicationError(RuntimeError):
     """Raised when applying a validated patch fails on disk or post-write verification."""
@@ -79,29 +91,41 @@ class PatchApplicationError(RuntimeError):
         self,
         message: str,
         *,
+        status: str = "aborted_before_write",
         changed_files: tuple[str, ...] = (),
+        restored_files: tuple[str, ...] = (),
+        uncertain_files: tuple[str, ...] = (),
+        leftover_temp_files: tuple[str, ...] = (),
         rollback_attempted: bool = False,
         rollback_succeeded: bool = False,
+        interrupted: bool = False,
     ) -> None:
         super().__init__(message)
+        self.status = status
         self.changed_files = changed_files
+        self.restored_files = restored_files
+        self.uncertain_files = uncertain_files
+        self.leftover_temp_files = leftover_temp_files
         self.rollback_attempted = rollback_attempted
         self.rollback_succeeded = rollback_succeeded
+        self.interrupted = interrupted
 
 
 @dataclass(frozen=True)
 class PatchLimits:
     """Strict bounds for structured edit proposals, diffs, and target files."""
 
-    max_files_per_proposal: int = 1
-    max_operations_per_proposal: int = 8
+    max_files_per_proposal: int = 5
+    max_operations_per_file: int = 8
+    max_operations_per_proposal: int = 20
     max_old_text_chars: int = 4_000
     max_new_text_chars: int = 6_000
-    max_total_proposal_chars: int = 12_000
+    max_total_proposal_chars: int = 20_000
     max_file_size_bytes: int = DEFAULT_LIMITS.max_file_size_bytes
+    max_aggregate_resulting_bytes: int = 512 * 1024
     max_diff_chars: int = 10_000
     max_diff_lines: int = 300
-    max_model_response_chars: int = 24_000
+    max_model_response_chars: int = 32_000
     max_summary_chars: int = 300
     max_reason_chars: int = 300
     max_notes: int = 10
@@ -133,6 +157,11 @@ class FileIntegrity:
     has_bom: bool
     newline_style: str
     ended_with_newline: bool
+    st_dev: Optional[int] = None
+    st_ino: Optional[int] = None
+    st_nlink: Optional[int] = None
+    st_file_attributes: Optional[int] = None
+    mode: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +182,26 @@ class ProposedFileChange:
 
 
 @dataclass(frozen=True)
+class SyntaxCheckResult:
+    """Outcome of static Python AST syntax checking (does not execute code)."""
+
+    checked_files: tuple[str, ...]
+    skipped_files: tuple[str, ...]
+    passed: bool
+    message: str
+
+
+@dataclass(frozen=True)
+class CrossFileImpactReport:
+    """Conservative bounded reference-consistency report for a change set."""
+
+    syntax_check: SyntaxCheckResult
+    referenced_unmodified_files: tuple[str, ...]
+    searched_symbols: tuple[str, ...]
+    limitations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class FileApplyOutcome:
     """Result for a single file modified during proposal application."""
 
@@ -170,6 +219,12 @@ class PatchApplyResult:
 
     proposal_id: str
     outcomes: tuple[FileApplyOutcome, ...]
+    status: str = "succeeded"
+    restored_files: tuple[str, ...] = ()
+    uncertain_files: tuple[str, ...] = ()
+    leftover_temp_files: tuple[str, ...] = ()
+    rollback_attempted: bool = False
+    rollback_succeeded: bool = False
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -395,6 +450,11 @@ def validate_editable_file(
         has_bom=has_bom,
         newline_style=newline_style,
         ended_with_newline=ended_with_newline,
+        st_dev=getattr(lstat, "st_dev", None),
+        st_ino=getattr(lstat, "st_ino", None),
+        st_nlink=getattr(lstat, "st_nlink", None),
+        st_file_attributes=getattr(lstat, "st_file_attributes", None),
+        mode=stat.S_IMODE(lstat.st_mode),
     )
     return integrity, text
 
@@ -500,16 +560,17 @@ def build_proposed_file_change(
     """Validate operations against a single target file and compute in-memory diff."""
     if not operations:
         raise PatchValidationError("Proposal must contain at least one edit operation.")
-    if len(operations) > limits.max_operations_per_proposal:
+    per_file_cap = min(limits.max_operations_per_file, limits.max_operations_per_proposal)
+    if len(operations) > per_file_cap:
         raise PatchValidationError(
-            f"Proposal contains {len(operations)} operations, exceeding limit of "
-            f"{limits.max_operations_per_proposal}."
+            f"Target file contains {len(operations)} operations, exceeding per-file limit of "
+            f"{per_file_cap}."
         )
 
     normalized_paths = {normalize_relative_edit_path(op.path) for op in operations}
-    if len(normalized_paths) > limits.max_files_per_proposal:
+    if len(normalized_paths) > 1:
         raise PatchValidationError(
-            f"Task 06 supports editing at most {limits.max_files_per_proposal} file per proposal "
+            "Single-file change builder expects operations for one target file "
             f"(received {len(normalized_paths)} files)."
         )
 
@@ -614,7 +675,7 @@ def build_proposed_file_change(
         limits=limits,
     )
 
-    return ProposedFileChange(
+    change = ProposedFileChange(
         relative_path=target_rel_path,
         integrity=integrity,
         operations=tuple(ordered_ops),
@@ -627,6 +688,248 @@ def build_proposed_file_change(
         unified_diff=unified_diff,
         diff_truncated=diff_truncated,
     )
+    if target_rel_path.endswith(".py"):
+        validate_python_syntax_ast([change])
+    return change
+
+
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
+
+
+def validate_python_syntax_ast(changes: Sequence[ProposedFileChange]) -> SyntaxCheckResult:
+    """Parse proposed Python file contents using ast.parse without executing any code."""
+    checked: list[str] = []
+    skipped: list[str] = []
+    for change in changes:
+        if not change.relative_path.endswith(".py"):
+            skipped.append(change.relative_path)
+            continue
+        try:
+            ast.parse(change.proposed_text, filename=change.relative_path)
+        except SyntaxError as exc:
+            line_info = f" at line {exc.lineno}" if exc.lineno is not None else ""
+            raise PatchValidationError(
+                f"Python syntax error in proposed '{change.relative_path}'{line_info}: {exc.msg}."
+            ) from exc
+        checked.append(change.relative_path)
+
+    if checked:
+        msg = (
+            f"ast.parse syntax check passed for {len(checked)} Python file(s) "
+            "(syntax only; does not verify runtime behavior)."
+        )
+    else:
+        msg = "No Python (.py) files in change set; AST syntax check skipped."
+    return SyntaxCheckResult(
+        checked_files=tuple(checked),
+        skipped_files=tuple(skipped),
+        passed=True,
+        message=msg,
+    )
+
+
+def _extract_top_level_python_defs(source: str, filename: str) -> set[str]:
+    """Extract top-level def/async def/class names from Python source via AST."""
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+    return names
+
+
+def analyze_cross_file_references(
+    repo_root: Path,
+    changes: Sequence[ProposedFileChange],
+) -> CrossFileImpactReport:
+    """Run conservative AST syntax check and bounded literal reference scan."""
+    syntax_check = validate_python_syntax_ast(changes)
+    target_set = {change.relative_path for change in changes}
+
+    candidate_symbols: list[str] = []
+    seen_symbols: set[str] = set()
+
+    for change in changes:
+        if change.relative_path.endswith(".py"):
+            old_defs = _extract_top_level_python_defs(change.original_text, change.relative_path)
+            new_defs = _extract_top_level_python_defs(change.proposed_text, change.relative_path)
+            for sym in sorted((old_defs - new_defs) | (new_defs - old_defs)):
+                if len(sym) >= 3 and sym not in seen_symbols:
+                    seen_symbols.add(sym)
+                    candidate_symbols.append(sym)
+        for op in change.operations:
+            for token in _IDENT_RE.findall(op.old_text):
+                if token not in seen_symbols and token not in {
+                    "def", "class", "return", "import", "from", "self", "None", "True", "False"
+                }:
+                    seen_symbols.add(token)
+                    candidate_symbols.append(token)
+                if len(candidate_symbols) >= 6:
+                    break
+
+    referenced_files: list[str] = []
+    seen_files: set[str] = set()
+    limitations: list[str] = [
+        "Bounded literal/AST reference inspection only; not a complete project-wide dependency graph.",
+    ]
+
+    searched_symbols = tuple(candidate_symbols[:4])
+    for sym in searched_symbols:
+        try:
+            search_res = search_repository(repo_root, sym, context_lines=0)
+        except RepositoryError:
+            continue
+        for match in search_res.matches:
+            if match.relative_path in target_set or match.relative_path in seen_files:
+                continue
+            seen_files.add(match.relative_path)
+            referenced_files.append(match.relative_path)
+        if search_res.truncated:
+            limitations.append(
+                f"Reference search for '{sym}' reached bounded output limits; additional matches may exist."
+            )
+
+    return CrossFileImpactReport(
+        syntax_check=syntax_check,
+        referenced_unmodified_files=tuple(sorted(referenced_files)[:20]),
+        searched_symbols=searched_symbols,
+        limitations=tuple(limitations),
+    )
+
+
+def build_changeset_changes(
+    repo_root: Path,
+    operations: Sequence[EditOperation],
+    *,
+    limits: PatchLimits = DEFAULT_PATCH_LIMITS,
+) -> tuple[ProposedFileChange, ...]:
+    """Validate a multi-file change set, grouping operations per unique target file."""
+    if not operations:
+        raise PatchValidationError("Proposal must contain at least one edit operation.")
+    if len(operations) > limits.max_operations_per_proposal:
+        raise PatchValidationError(
+            f"Proposal contains {len(operations)} operations, exceeding limit of "
+            f"{limits.max_operations_per_proposal}."
+        )
+
+    grouped: dict[str, list[EditOperation]] = {}
+    seen_op_keys: set[tuple[str, str]] = set()
+
+    for op in operations:
+        norm_path = normalize_relative_edit_path(op.path)
+        op_key = (norm_path, op.old_text)
+        if op_key in seen_op_keys:
+            raise PatchValidationError(
+                f"Duplicate operation targeting identical old_text in '{norm_path}'."
+            )
+        seen_op_keys.add(op_key)
+        grouped.setdefault(norm_path, []).append(op)
+
+    if len(grouped) > limits.max_files_per_proposal:
+        raise PatchValidationError(
+            f"Proposal targets {len(grouped)} files, exceeding maximum of "
+            f"{limits.max_files_per_proposal} files per proposal."
+        )
+
+    changes: list[ProposedFileChange] = []
+    aggregate_bytes = 0
+    for file_path, file_ops in grouped.items():
+        if len(file_ops) > limits.max_operations_per_file:
+            raise PatchValidationError(
+                f"Target '{file_path}' has {len(file_ops)} operations, exceeding per-file limit of "
+                f"{limits.max_operations_per_file}."
+            )
+        change = build_proposed_file_change(repo_root, file_ops, limits=limits)
+        aggregate_bytes += len(change.proposed_bytes)
+        if aggregate_bytes > limits.max_aggregate_resulting_bytes:
+            raise PatchValidationError(
+                f"Aggregate proposed file size ({aggregate_bytes} bytes) exceeds limit of "
+                f"{limits.max_aggregate_resulting_bytes} bytes."
+            )
+        changes.append(change)
+
+    validate_python_syntax_ast(changes)
+    return tuple(changes)
+
+
+def format_changeset_diff(
+    changes: Sequence[ProposedFileChange],
+    *,
+    limits: PatchLimits = DEFAULT_PATCH_LIMITS,
+) -> tuple[str, bool, tuple[str, ...]]:
+    """Combine per-file unified diffs under strict aggregate line and character limits."""
+    kept_lines: list[str] = []
+    truncated_or_omitted: list[str] = []
+    truncated = False
+    char_count = 0
+
+    for idx, change in enumerate(changes):
+        if change.diff_truncated and change.relative_path not in truncated_or_omitted:
+            truncated = True
+            truncated_or_omitted.append(change.relative_path)
+
+        file_lines = change.unified_diff.splitlines() if change.unified_diff else []
+        if not file_lines:
+            continue
+
+        if truncated:
+            truncated_or_omitted.append(change.relative_path)
+            continue
+
+        section_lines = ([""] if idx > 0 and kept_lines else []) + file_lines
+        for line in section_lines:
+            if len(kept_lines) >= limits.max_diff_lines:
+                truncated = True
+                if change.relative_path not in truncated_or_omitted:
+                    truncated_or_omitted.append(change.relative_path)
+                break
+            next_cost = len(line) + (1 if kept_lines else 0)
+            if char_count + next_cost > limits.max_diff_chars:
+                truncated = True
+                if change.relative_path not in truncated_or_omitted:
+                    truncated_or_omitted.append(change.relative_path)
+                break
+            kept_lines.append(line)
+            char_count += next_cost
+
+    if truncated:
+        omitted_info = ", ".join(dict.fromkeys(truncated_or_omitted)) or "later sections"
+        kept_lines.append(
+            f"... [combined diff preview truncated at {len(kept_lines)} lines / {char_count} chars; "
+            f"affected/omitted files: {omitted_info}]"
+        )
+
+    return "\n".join(kept_lines), truncated, tuple(dict.fromkeys(truncated_or_omitted))
+
+
+def _verify_file_identity(current: FileIntegrity, expected: FileIntegrity) -> None:
+    """Verify platform file identity, attributes, and permissions have not unexpectedly changed."""
+    if expected.st_dev is not None and current.st_dev != expected.st_dev:
+        raise StaleProposalError(
+            f"Target file '{expected.relative_path}' device ID changed since proposal creation."
+        )
+    if expected.st_ino is not None and current.st_ino != expected.st_ino:
+        raise StaleProposalError(
+            f"Target file '{expected.relative_path}' inode/file ID changed since proposal creation."
+        )
+    if expected.st_nlink is not None and current.st_nlink != expected.st_nlink:
+        raise StaleProposalError(
+            f"Target file '{expected.relative_path}' hard-link count changed since proposal creation."
+        )
+    if (
+        expected.st_file_attributes is not None
+        and current.st_file_attributes != expected.st_file_attributes
+    ):
+        raise StaleProposalError(
+            f"Target file '{expected.relative_path}' attributes changed since proposal creation."
+        )
+    if expected.mode is not None and current.mode != expected.mode:
+        raise StaleProposalError(
+            f"Target file '{expected.relative_path}' permissions/mode changed since proposal creation."
+        )
 
 
 def revalidate_proposed_change(
@@ -635,7 +938,7 @@ def revalidate_proposed_change(
     *,
     limits: PatchLimits = DEFAULT_PATCH_LIMITS,
 ) -> tuple[bytes, int]:
-    """Revalidate target file integrity, staleness, and recomputed hash before write."""
+    """Revalidate target file integrity, identity, staleness, and recomputed hash before write."""
     current_integrity, _ = validate_editable_file(
         repo_root,
         change.relative_path,
@@ -646,6 +949,8 @@ def revalidate_proposed_change(
         raise StaleProposalError(
             f"Target path '{change.relative_path}' resolved to a different location than when proposed."
         )
+
+    _verify_file_identity(current_integrity, change.integrity)
 
     if (
         current_integrity.sha256_before != change.integrity.sha256_before
@@ -659,6 +964,7 @@ def revalidate_proposed_change(
         current_integrity.encoding != change.integrity.encoding
         or current_integrity.has_bom != change.integrity.has_bom
         or current_integrity.newline_style != change.integrity.newline_style
+        or current_integrity.ended_with_newline != change.integrity.ended_with_newline
     ):
         raise StaleProposalError(
             f"Target file '{change.relative_path}' encoding or newline style changed since proposal."
@@ -690,12 +996,15 @@ def revalidate_proposed_change(
     return original_bytes, mode
 
 
-def _atomic_write_same_dir(
+def _create_verified_temp_file(
     target_path: Path,
     payload: bytes,
+    expected_sha256: str,
     mode: int,
-) -> None:
-    """Write payload to a same-directory temp file and replace target_path atomically."""
+    *,
+    temp_tracker: Optional[list[Optional[Path]]] = None,
+) -> Path:
+    """Write payload to a unique same-directory temp file, fsync, chmod, and verify its hash."""
     parent_dir = target_path.parent
     tmp_path: Optional[Path] = None
     try:
@@ -707,6 +1016,8 @@ def _atomic_write_same_dir(
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
+            if temp_tracker is not None:
+                temp_tracker.append(tmp_path)
             handle.write(payload)
             handle.flush()
             try:
@@ -719,19 +1030,233 @@ def _atomic_write_same_dir(
         except OSError:
             pass
 
-        if _is_reparse_or_symlink(target_path):
-            raise PatchValidationError(
-                f"Target '{target_path.name}' became a symlink or reparse point before replace."
-            )
+        written = tmp_path.read_bytes()
+        if hashlib.sha256(written).hexdigest() != expected_sha256:
+            raise OSError(f"Prepared temporary file hash mismatch for '{target_path.name}'.")
 
-        os.replace(tmp_path, target_path)
+        verified_path = tmp_path
         tmp_path = None
+        return verified_path
     finally:
-        if tmp_path is not None and tmp_path.exists():
+        if temp_tracker is None and tmp_path is not None and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+def _cleanup_temp_paths(temp_paths: Sequence[Optional[Path]]) -> tuple[str, ...]:
+    """Remove any leftover temporary files on all exit paths and report any that remain."""
+    leftover: list[str] = []
+    seen: set[str] = set()
+    for tmp_path in temp_paths:
+        if tmp_path is None:
+            continue
+        key = str(tmp_path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not tmp_path.exists():
+            continue
+        try:
+            tmp_path.unlink()
+        except OSError:
+            if tmp_path.exists():
+                leftover.append(key)
+    return tuple(leftover)
+
+
+def _atomic_write_same_dir(
+    target_path: Path,
+    payload: bytes,
+    mode: int,
+) -> None:
+    """Write payload to a same-directory temp file and replace target_path atomically."""
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    tmp_path: Optional[Path] = None
+    try:
+        tmp_path = _create_verified_temp_file(target_path, payload, expected_sha, mode)
+        if _is_reparse_or_symlink(target_path):
+            raise PatchValidationError(
+                f"Target '{target_path.name}' became a symlink or reparse point before replace."
+            )
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+    finally:
+        leftover = _cleanup_temp_paths([tmp_path])
+        if leftover:
+            raise OSError(f"Unable to remove temporary file(s): {', '.join(leftover)}")
+
+
+def _dedupe_paths(*groups: Sequence[str]) -> tuple[str, ...]:
+    """Combine path sequences while preserving order and removing duplicates."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for group in groups:
+        for item in group:
+            if item and item not in seen:
+                seen.add(item)
+                ordered.append(item)
+    return tuple(ordered)
+
+
+def _verify_target_before_replace(repo_root: Path, change: ProposedFileChange) -> None:
+    """Revalidate canonical path, type, platform identity, and original SHA-256 before replace."""
+    target_path = change.integrity.resolved_path
+    try:
+        resolved_root = repo_root.resolve(strict=True)
+        resolved_target = resolve_repo_path(resolved_root, change.relative_path)
+    except (OSError, RepositoryError) as exc:
+        raise StaleProposalError(
+            f"Target path '{change.relative_path}' could not be safely resolved: {exc}"
+        ) from exc
+
+    if resolved_target != target_path:
+        raise StaleProposalError(
+            f"Target path '{change.relative_path}' resolved to a different location than when proposed."
+        )
+    if _is_reparse_or_symlink(target_path):
+        raise StaleProposalError(
+            f"Target '{change.relative_path}' became a symlink or reparse point."
+        )
+    lstat = os.lstat(target_path)
+    if not stat.S_ISREG(lstat.st_mode):
+        raise StaleProposalError(
+            f"Target '{change.relative_path}' is no longer a regular file."
+        )
+    current_identity = FileIntegrity(
+        relative_path=change.relative_path,
+        resolved_path=target_path,
+        sha256_before=change.integrity.sha256_before,
+        size_bytes_before=lstat.st_size,
+        encoding=change.integrity.encoding,
+        has_bom=change.integrity.has_bom,
+        newline_style=change.integrity.newline_style,
+        ended_with_newline=change.integrity.ended_with_newline,
+        st_dev=getattr(lstat, "st_dev", None),
+        st_ino=getattr(lstat, "st_ino", None),
+        st_nlink=getattr(lstat, "st_nlink", None),
+        st_file_attributes=getattr(lstat, "st_file_attributes", None),
+        mode=stat.S_IMODE(lstat.st_mode),
+    )
+    _verify_file_identity(current_identity, change.integrity)
+    if lstat.st_size != change.integrity.size_bytes_before:
+        raise StaleProposalError(
+            f"Target file '{change.relative_path}' size changed before replacement."
+        )
+    current_bytes = target_path.read_bytes()
+    if hashlib.sha256(current_bytes).hexdigest() != change.integrity.sha256_before:
+        raise StaleProposalError(
+            f"Target file '{change.relative_path}' changed immediately before replacement."
+        )
+
+
+def _restore_single_target_safely(
+    repo_root: Path,
+    change: ProposedFileChange,
+    original_bytes: bytes,
+    mode: int,
+    leftover_tracker: list[str],
+) -> bool:
+    """Safely prepare, recheck target proposed hash, restore original, and verify original hash."""
+    target_path = change.integrity.resolved_path
+    rb_temps: list[Optional[Path]] = []
+    try:
+        _create_verified_temp_file(
+            target_path,
+            original_bytes,
+            change.integrity.sha256_before,
+            mode,
+            temp_tracker=rb_temps,
+        )
+        rb_tmp = rb_temps[0]
+        assert rb_tmp is not None
+
+        # Best-effort last-moment recheck immediately before rollback os.replace:
+        # confirm path confinement, non-symlink/regular file, and proposed SHA-256.
+        resolved_root = repo_root.resolve(strict=True)
+        resolved_target = resolve_repo_path(resolved_root, change.relative_path)
+        if resolved_target != target_path or _is_reparse_or_symlink(target_path):
+            return False
+        lstat = os.lstat(target_path)
+        if not stat.S_ISREG(lstat.st_mode):
+            return False
+        pre_replace_sha = hashlib.sha256(target_path.read_bytes()).hexdigest()
+        if pre_replace_sha != change.sha256_after:
+            return False
+
+        os.replace(rb_tmp, target_path)
+        rb_temps[0] = None
+
+        verify_bytes = target_path.read_bytes()
+        return hashlib.sha256(verify_bytes).hexdigest() == change.integrity.sha256_before
+    except (Exception, KeyboardInterrupt):
+        return False
+    finally:
+        leftover_tracker.extend(_cleanup_temp_paths(rb_temps))
+
+
+def _recover_transaction_targets(
+    repo_root: Path,
+    candidate_entries: Sequence[tuple[ProposedFileChange, bytes, int]],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Hash-aware reverse-order recovery shared by ordinary failures and KeyboardInterrupt.
+
+    Policy per target:
+    - current SHA-256 == sha256_before: original content intact; leave untouched.
+    - current SHA-256 == sha256_after: this proposal's replacement is present; prepare rollback
+      temp, recheck current hash immediately before os.replace, restore, and verify sha256_before.
+    - current SHA-256 matches neither, target is symlink/non-regular, or unreadable: mark
+      uncertain and never overwrite.
+    """
+    identified_changed: list[str] = []
+    restored: list[str] = []
+    uncertain: list[str] = []
+    leftover_tracker: list[str] = []
+
+    for change, original_bytes, mode in reversed(candidate_entries):
+        target_path = change.integrity.resolved_path
+        try:
+            resolved_root = repo_root.resolve(strict=True)
+            resolved_target = resolve_repo_path(resolved_root, change.relative_path)
+            if resolved_target != target_path or _is_reparse_or_symlink(target_path):
+                uncertain.append(change.relative_path)
+                continue
+            lstat = os.lstat(target_path)
+            if not stat.S_ISREG(lstat.st_mode):
+                uncertain.append(change.relative_path)
+                continue
+            current_bytes = target_path.read_bytes()
+            current_sha = hashlib.sha256(current_bytes).hexdigest()
+        except (Exception, KeyboardInterrupt):
+            uncertain.append(change.relative_path)
+            continue
+
+        if current_sha == change.integrity.sha256_before:
+            continue
+
+        if current_sha != change.sha256_after:
+            uncertain.append(change.relative_path)
+            continue
+
+        identified_changed.append(change.relative_path)
+        if _restore_single_target_safely(
+            repo_root,
+            change,
+            original_bytes,
+            mode,
+            leftover_tracker,
+        ):
+            restored.append(change.relative_path)
+        else:
+            uncertain.append(change.relative_path)
+
+    changed_forward = tuple(
+        c.relative_path
+        for c, _, _ in candidate_entries
+        if c.relative_path in set(identified_changed)
+    )
+    return changed_forward, tuple(restored), tuple(uncertain), _dedupe_paths(leftover_tracker)
 
 
 def apply_proposed_changes(
@@ -741,100 +1266,367 @@ def apply_proposed_changes(
     *,
     limits: PatchLimits = DEFAULT_PATCH_LIMITS,
 ) -> PatchApplyResult:
-    """Revalidate all targets, apply atomically, and verify post-write SHA-256 hashes."""
+    """Execute bounded multi-file prepare, revalidate, replace, verify, and recovery sequence.
+
+    Note: Standard filesystems do not provide an indivisible multi-file commit across
+    separate files. This routine prepares and verifies every temporary file before
+    replacing any original, revalidates each target immediately before its own replace,
+    verifies each resulting file hash, and applies unified hash-aware reverse-order
+    recovery on failure or KeyboardInterrupt, but cannot prevent partial state on abrupt
+    process termination (e.g. SIGKILL), power loss, or concurrent writes between the final
+    check and os.replace.
+    """
     if not changes:
         raise PatchValidationError("Cannot apply an empty proposal.")
     if len(changes) > limits.max_files_per_proposal:
         raise PatchValidationError(
-            f"Task 06 supports applying at most {limits.max_files_per_proposal} file per proposal."
+            f"Proposal targets {len(changes)} files, exceeding maximum of "
+            f"{limits.max_files_per_proposal} files."
         )
 
-    # Phase 1: Revalidate every target and capture original bytes before any write.
-    prepared: list[tuple[ProposedFileChange, bytes, int]] = []
-    for change in changes:
-        original_bytes, mode = revalidate_proposed_change(
-            repo_root,
-            change,
-            limits=limits,
-        )
-        prepared.append((change, original_bytes, mode))
+    seen_paths = [change.relative_path for change in changes]
+    if len(set(seen_paths)) != len(seen_paths):
+        raise PatchValidationError("Cannot apply proposal with duplicate target paths.")
 
-    # Phase 2: Atomic replacement and post-write verification.
+    aggregate_bytes = sum(len(change.proposed_bytes) for change in changes)
+    if aggregate_bytes > limits.max_aggregate_resulting_bytes:
+        raise PatchValidationError(
+            f"Aggregate proposed file size ({aggregate_bytes} bytes) exceeds limit of "
+            f"{limits.max_aggregate_resulting_bytes} bytes."
+        )
+
+    # PREPARE PHASE 1: Revalidate every target and capture original bytes/metadata in memory.
+    validated_entries: list[tuple[ProposedFileChange, bytes, int]] = []
+    try:
+        for change in changes:
+            original_bytes, mode = revalidate_proposed_change(
+                repo_root,
+                change,
+                limits=limits,
+            )
+            validated_entries.append((change, original_bytes, mode))
+    except KeyboardInterrupt as exc:
+        raise PatchApplicationError(
+            "Operation interrupted during pre-apply validation before any files were modified.",
+            status="interrupted_before_write",
+            changed_files=(),
+            restored_files=(),
+            uncertain_files=(),
+            leftover_temp_files=(),
+            rollback_attempted=False,
+            rollback_succeeded=False,
+            interrupted=True,
+        ) from exc
+
+    # PREPARE PHASE 2: Write, fsync, chmod, and verify all same-directory temp files.
+    prepared_temp_paths: list[Optional[Path]] = []
+    try:
+        for change, _, mode in validated_entries:
+            _create_verified_temp_file(
+                change.integrity.resolved_path,
+                change.proposed_bytes,
+                change.sha256_after,
+                mode,
+                temp_tracker=prepared_temp_paths,
+            )
+    except KeyboardInterrupt as exc:
+        leftovers = _cleanup_temp_paths(prepared_temp_paths)
+        raise PatchApplicationError(
+            "Operation interrupted during preparation before modifying any original files.",
+            status="interrupted_before_write",
+            changed_files=(),
+            restored_files=(),
+            uncertain_files=(),
+            leftover_temp_files=leftovers,
+            rollback_attempted=False,
+            rollback_succeeded=False,
+            interrupted=True,
+        ) from exc
+    except Exception as exc:
+        leftovers = _cleanup_temp_paths(prepared_temp_paths)
+        raise PatchApplicationError(
+            f"Preparation failed before modifying any files: {exc}",
+            status="aborted_before_write",
+            changed_files=(),
+            restored_files=(),
+            uncertain_files=(),
+            leftover_temp_files=leftovers,
+            rollback_attempted=False,
+            rollback_succeeded=False,
+        ) from exc
+
+    # FINAL PRE-REPLACE REVALIDATION: Confirm all original files did not change during prep.
+    try:
+        for change, _, _ in validated_entries:
+            _verify_target_before_replace(repo_root, change)
+    except KeyboardInterrupt as exc:
+        leftovers = _cleanup_temp_paths(prepared_temp_paths)
+        raise PatchApplicationError(
+            "Operation interrupted during final pre-replacement validation before modifying any files.",
+            status="interrupted_before_write",
+            changed_files=(),
+            restored_files=(),
+            uncertain_files=(),
+            leftover_temp_files=leftovers,
+            rollback_attempted=False,
+            rollback_succeeded=False,
+            interrupted=True,
+        ) from exc
+    except StaleProposalError as exc:
+        leftovers = _cleanup_temp_paths(prepared_temp_paths)
+        if leftovers:
+            raise StaleProposalError(
+                f"{exc} Leftover temporary file(s) could not be removed: {', '.join(leftovers)}.",
+                leftover_temp_files=leftovers,
+            ) from exc
+        raise
+    except Exception as exc:
+        leftovers = _cleanup_temp_paths(prepared_temp_paths)
+        raise PatchApplicationError(
+            f"Final pre-replacement check failed before modifying any files: {exc}",
+            status="aborted_before_write",
+            changed_files=(),
+            restored_files=(),
+            uncertain_files=(),
+            leftover_temp_files=leftovers,
+            rollback_attempted=False,
+            rollback_succeeded=False,
+        ) from exc
+
+    # REPLACEMENT PHASE: Per-target revalidation, replace in deterministic order, verify SHA-256.
     applied_records: list[tuple[ProposedFileChange, bytes, int]] = []
     outcomes: list[FileApplyOutcome] = []
 
-    for change, original_bytes, mode in prepared:
-        target_path = change.integrity.resolved_path
-        try:
-            _atomic_write_same_dir(target_path, change.proposed_bytes, mode)
-        except Exception as exc:
-            rollback_ok = False
-            rollback_attempted = bool(applied_records)
-            if rollback_attempted:
-                rollback_ok = _rollback_applied_files(applied_records)
-            raise PatchApplicationError(
-                f"Failed to write '{change.relative_path}': {exc}",
-                changed_files=tuple(item[0].relative_path for item in applied_records),
-                rollback_attempted=rollback_attempted,
-                rollback_succeeded=rollback_ok,
-            ) from exc
+    try:
+        for idx, (change, original_bytes, mode) in enumerate(validated_entries):
+            target_path = change.integrity.resolved_path
+            tmp_path = prepared_temp_paths[idx]
+            assert tmp_path is not None
 
-        applied_records.append((change, original_bytes, mode))
+            try:
+                _verify_target_before_replace(repo_root, change)
+                os.replace(tmp_path, target_path)
+                prepared_temp_paths[idx] = None
+            except KeyboardInterrupt as exc:
+                prep_leftovers = _cleanup_temp_paths(prepared_temp_paths)
+                changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+                    repo_root,
+                    validated_entries[: idx + 1],
+                )
+                all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+                if not changed and not uncertain:
+                    raise PatchApplicationError(
+                        f"Operation interrupted before replacing '{change.relative_path}'; no original files were modified.",
+                        status="interrupted_before_write",
+                        changed_files=(),
+                        restored_files=(),
+                        uncertain_files=(),
+                        leftover_temp_files=all_leftovers,
+                        rollback_attempted=False,
+                        rollback_succeeded=False,
+                        interrupted=True,
+                    ) from exc
 
-        # Post-write integrity verification: re-read from disk and verify SHA-256.
-        try:
-            if _is_reparse_or_symlink(target_path):
-                raise OSError("Target became a symlink or reparse point after write.")
-            written_bytes = target_path.read_bytes()
-            actual_sha = hashlib.sha256(written_bytes).hexdigest()
-        except OSError as exc:
-            rollback_ok = _rollback_applied_files(applied_records)
-            raise PatchApplicationError(
-                f"Post-write read verification failed for '{change.relative_path}': {exc}",
-                changed_files=(change.relative_path,),
-                rollback_attempted=True,
-                rollback_succeeded=rollback_ok,
-            ) from exc
+                rb_ok = bool(changed) and not uncertain and len(restored) == len(changed)
+                raise PatchApplicationError(
+                    f"Operation interrupted during replacement of '{change.relative_path}'.",
+                    status="interrupted_rolled_back" if rb_ok else "interrupted_rollback_incomplete",
+                    changed_files=changed,
+                    restored_files=restored,
+                    uncertain_files=uncertain,
+                    leftover_temp_files=all_leftovers,
+                    rollback_attempted=bool(changed),
+                    rollback_succeeded=rb_ok,
+                    interrupted=True,
+                ) from exc
+            except StaleProposalError as exc:
+                prep_leftovers = _cleanup_temp_paths(prepared_temp_paths)
+                if not applied_records:
+                    if prep_leftovers:
+                        raise StaleProposalError(
+                            f"{exc} Leftover temporary file(s) could not be removed: {', '.join(prep_leftovers)}.",
+                            leftover_temp_files=prep_leftovers,
+                        ) from exc
+                    raise
 
-        if actual_sha != change.sha256_after:
-            rollback_ok = _rollback_applied_files(applied_records)
-            raise PatchApplicationError(
-                f"Post-write SHA-256 mismatch for '{change.relative_path}' "
-                f"(expected {change.sha256_after[:12]}, got {actual_sha[:12]}).",
-                changed_files=tuple(item[0].relative_path for item in applied_records),
-                rollback_attempted=True,
-                rollback_succeeded=rollback_ok,
+                changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+                    repo_root,
+                    validated_entries[:idx],
+                )
+                # Preserve the externally modified target without overwriting it, and report it uncertain.
+                combined_uncertain = _dedupe_paths(uncertain, (change.relative_path,))
+                all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+                raise PatchApplicationError(
+                    f"Target '{change.relative_path}' changed externally before replacement and was left untouched: {exc}",
+                    status="failed_rollback_incomplete",
+                    changed_files=changed,
+                    restored_files=restored,
+                    uncertain_files=combined_uncertain,
+                    leftover_temp_files=all_leftovers,
+                    rollback_attempted=bool(changed),
+                    rollback_succeeded=False,
+                ) from exc
+            except Exception as exc:
+                prep_leftovers = _cleanup_temp_paths(prepared_temp_paths)
+                if not applied_records:
+                    # Check whether the target itself remained untouched or was modified before error.
+                    changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+                        repo_root,
+                        validated_entries[: idx + 1],
+                    )
+                    all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+                    if not changed and not uncertain:
+                        raise PatchApplicationError(
+                            f"Failed to replace '{change.relative_path}' before any originals changed: {exc}",
+                            status="aborted_before_write",
+                            changed_files=(),
+                            restored_files=(),
+                            uncertain_files=(),
+                            leftover_temp_files=all_leftovers,
+                            rollback_attempted=False,
+                            rollback_succeeded=False,
+                        ) from exc
+                    rb_ok = bool(changed) and not uncertain and len(restored) == len(changed)
+                    raise PatchApplicationError(
+                        f"Failed during replacement of '{change.relative_path}': {exc}",
+                        status="failed_rolled_back" if rb_ok else "failed_rollback_incomplete",
+                        changed_files=changed,
+                        restored_files=restored,
+                        uncertain_files=uncertain,
+                        leftover_temp_files=all_leftovers,
+                        rollback_attempted=bool(changed),
+                        rollback_succeeded=rb_ok,
+                    ) from exc
+
+                changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+                    repo_root,
+                    validated_entries[: idx + 1],
+                )
+                all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+                rb_ok = bool(changed) and not uncertain and len(restored) == len(changed)
+                raise PatchApplicationError(
+                    f"Failed to replace '{change.relative_path}': {exc}",
+                    status="failed_rolled_back" if rb_ok else "failed_rollback_incomplete",
+                    changed_files=changed,
+                    restored_files=restored,
+                    uncertain_files=uncertain,
+                    leftover_temp_files=all_leftovers,
+                    rollback_attempted=bool(changed),
+                    rollback_succeeded=rb_ok,
+                ) from exc
+
+            applied_records.append((change, original_bytes, mode))
+
+            try:
+                if _is_reparse_or_symlink(target_path):
+                    raise OSError("Target became a symlink or reparse point after write.")
+                written_bytes = target_path.read_bytes()
+                actual_sha = hashlib.sha256(written_bytes).hexdigest()
+            except KeyboardInterrupt as exc:
+                prep_leftovers = _cleanup_temp_paths(prepared_temp_paths)
+                changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+                    repo_root,
+                    validated_entries[: idx + 1],
+                )
+                all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+                rb_ok = bool(changed) and not uncertain and len(restored) == len(changed)
+                raise PatchApplicationError(
+                    f"Operation interrupted while verifying '{change.relative_path}'.",
+                    status="interrupted_rolled_back" if rb_ok else "interrupted_rollback_incomplete",
+                    changed_files=changed,
+                    restored_files=restored,
+                    uncertain_files=uncertain,
+                    leftover_temp_files=all_leftovers,
+                    rollback_attempted=bool(changed),
+                    rollback_succeeded=rb_ok,
+                    interrupted=True,
+                ) from exc
+            except OSError as exc:
+                prep_leftovers = _cleanup_temp_paths(prepared_temp_paths)
+                changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+                    repo_root,
+                    validated_entries[: idx + 1],
+                )
+                all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+                rb_ok = bool(changed) and not uncertain and len(restored) == len(changed)
+                raise PatchApplicationError(
+                    f"Post-write read verification failed for '{change.relative_path}': {exc}",
+                    status="failed_rolled_back" if rb_ok else "failed_rollback_incomplete",
+                    changed_files=changed,
+                    restored_files=restored,
+                    uncertain_files=uncertain,
+                    leftover_temp_files=all_leftovers,
+                    rollback_attempted=bool(changed),
+                    rollback_succeeded=rb_ok,
+                ) from exc
+
+            if actual_sha != change.sha256_after:
+                prep_leftovers = _cleanup_temp_paths(prepared_temp_paths)
+                changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+                    repo_root,
+                    validated_entries[: idx + 1],
+                )
+                all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+                rb_ok = bool(changed) and not uncertain and len(restored) == len(changed)
+                raise PatchApplicationError(
+                    f"Post-write SHA-256 mismatch for '{change.relative_path}' "
+                    f"(expected {change.sha256_after[:12]}, got {actual_sha[:12]}).",
+                    status="failed_rolled_back" if rb_ok else "failed_rollback_incomplete",
+                    changed_files=changed,
+                    restored_files=restored,
+                    uncertain_files=uncertain,
+                    leftover_temp_files=all_leftovers,
+                    rollback_attempted=bool(changed),
+                    rollback_succeeded=rb_ok,
+                )
+
+            outcomes.append(
+                FileApplyOutcome(
+                    relative_path=change.relative_path,
+                    sha256_before=change.integrity.sha256_before,
+                    sha256_after=actual_sha,
+                    size_bytes_after=len(written_bytes),
+                    added_lines=change.added_lines,
+                    removed_lines=change.removed_lines,
+                )
             )
-
-        outcomes.append(
-            FileApplyOutcome(
-                relative_path=change.relative_path,
-                sha256_before=change.integrity.sha256_before,
-                sha256_after=actual_sha,
-                size_bytes_after=len(written_bytes),
-                added_lines=change.added_lines,
-                removed_lines=change.removed_lines,
-            )
+    except KeyboardInterrupt as exc:
+        prep_leftovers = _cleanup_temp_paths(prepared_temp_paths)
+        changed, restored, uncertain, rb_leftovers = _recover_transaction_targets(
+            repo_root,
+            validated_entries,
         )
+        all_leftovers = _dedupe_paths(prep_leftovers, rb_leftovers)
+        if not changed and not uncertain:
+            raise PatchApplicationError(
+                "Operation interrupted during replacement before any original files were modified.",
+                status="interrupted_before_write",
+                changed_files=(),
+                restored_files=(),
+                uncertain_files=(),
+                leftover_temp_files=all_leftovers,
+                rollback_attempted=False,
+                rollback_succeeded=False,
+                interrupted=True,
+            ) from exc
+        rb_ok = bool(changed) and not uncertain and len(restored) == len(changed)
+        raise PatchApplicationError(
+            "Operation interrupted during multi-file replacement.",
+            status="interrupted_rolled_back" if rb_ok else "interrupted_rollback_incomplete",
+            changed_files=changed,
+            restored_files=restored,
+            uncertain_files=uncertain,
+            leftover_temp_files=all_leftovers,
+            rollback_attempted=bool(changed),
+            rollback_succeeded=rb_ok,
+            interrupted=True,
+        ) from exc
+    finally:
+        final_leftovers = _cleanup_temp_paths(prepared_temp_paths)
 
     return PatchApplyResult(
         proposal_id=proposal_id,
         outcomes=tuple(outcomes),
+        status="succeeded",
+        leftover_temp_files=final_leftovers,
     )
-
-
-def _rollback_applied_files(
-    applied_records: Sequence[tuple[ProposedFileChange, bytes, int]],
-) -> bool:
-    """Best-effort rollback of applied files to their captured original bytes."""
-    all_ok = True
-    for change, original_bytes, mode in reversed(applied_records):
-        target_path = change.integrity.resolved_path
-        try:
-            _atomic_write_same_dir(target_path, original_bytes, mode)
-            verify = target_path.read_bytes()
-            if hashlib.sha256(verify).hexdigest() != change.integrity.sha256_before:
-                all_ok = False
-        except Exception:
-            all_ok = False
-    return all_ok

@@ -104,6 +104,7 @@ Environment variables:
 | `AMD_BASE_URL` | AMD Token Lab OpenAI-compatible API base URL | `https://api.tokenlab.amd.com/v1` |
 | `AMD_MODEL` | Target model ID (verify via Token Lab `/models` API before use) | `Qwen4-35B-A3B` |
 | `AMD_REVIEW_TIMEOUT` | Per-request timeout in seconds for `/review` (`> 0` and `<= 300`; normal chat stays `30s`) | `90` |
+| `AMD_EDIT_TIMEOUT` | Per-request timeout in seconds for `/edit` proposal generation (`> 0` and `<= 300`; normal chat stays `30s`) | `120` |
 
 Never commit `.env` or hardcode API keys in source files.
 
@@ -212,18 +213,18 @@ You> /check
 You> /check tests
 ```
 
-### Safe Code Editing, Diff Preview, & Explicit Approval (`/edit`, `/diff`, `/apply`, `/discard`)
+### Safe Multi-File Code Editing, Diff Preview, & Explicit Approval (`/edit`, `/diff`, `/apply`, `/discard`)
 
-DevPilot AMD implements a strict proposal-and-approval editing workflow. **The AI model never writes files directly or executes commands**—it only proposes structured JSON text replacements, while deterministic local code validates paths, matches exact source text, generates a unified diff, and writes only after explicit user confirmation.
+DevPilot AMD implements a strict proposal-and-approval editing workflow covering both single-file (Task 06) and coordinated multi-file change sets (Task 07). **The AI model never writes files directly or executes commands**—it only proposes structured JSON text replacements for files whose permitted source content was supplied to it, while deterministic local code validates paths, checks syntax/consistency, generates unified diffs, and applies changes only after explicit whole-proposal approval. One proposal ID and one exact `APPLY <id>` confirmation approve the entire multi-file change set as a single unit.
 
 #### Workflow & Confirmation
 
-1. **`/edit <instruction>`**: Gathers bounded untrusted repository context, asks the active AMD Token Lab model for a raw JSON proposal, validates every rule locally, and stores at most one pending proposal **in memory only** (never in conversation history and never persisted to disk). Creating a new proposal is blocked while one is already pending—`/discard` or `/apply` it first.
-2. **`/diff`**: Displays the locally generated (`difflib`) unified diff, proposal ID, target file, `+`/`-` line counts, and live validation status without modifying any files. Output is bounded (`300` lines / `10,000` chars max) with an explicit truncation notice if exceeded, and sanitized against Rich markup and ANSI/control-sequence injection.
-3. **`/apply <proposal-id>`**: Requires the exact pending proposal ID, displays a concise confirmation summary, and requires you to type the exact phrase `APPLY <proposal-id>`. Empty input, `yes`, wrong phrases, wrong IDs, `Ctrl+C`, or `EOF` cancel with zero filesystem changes.
-4. **`/discard`**: Discards the pending proposal immediately without touching any repository files.
+1. **`/edit <instruction>`**: Gathers bounded cross-file untrusted repository context (prioritizing explicitly named target files; up to `6` relevant files, `80` lines / `4,500` chars per file, `12,000` chars total, labeled with explicit `=== BEGIN FILE: ... ===` boundaries), sends a non-streaming request to the active AMD Token Lab model using `AMD_EDIT_TIMEOUT` (default `120s`, max `300s`, connect `10s`; normal chat stays `30s`), validates every rule locally, computes per-file hashes and a deterministic proposal fingerprint, and stores at most one pending proposal **in memory only** (never in conversation history and never persisted to disk). Creating a new proposal is blocked while one is already pending—`/discard` or `/apply` it first. If `/edit` times out or AMD Token Lab returns an error (e.g., HTTP 503), proposal generation did not complete, no pending proposal is created, and no repository files are modified; you can retry or narrow your instruction.
+2. **`/diff`**: Displays the locally generated (`difflib`) multi-file unified diff grouped by file, proposal ID, fingerprint prefix, per-file original/proposed sizes and `+`/`-` line counts, aggregate totals, Python AST syntax check status, bounded reference-check findings/limitations, and live validation status without modifying any files. Output is bounded (`300` lines / `10,000` chars max across the change set) with an explicit truncation notice naming affected/omitted files if exceeded, and sanitized against Rich markup and ANSI/control-sequence injection.
+3. **`/apply <proposal-id>`**: Revalidates the entire change set and proposal fingerprint, lists all target files and aggregate counts, and requires you to type the exact phrase `APPLY <proposal-id>` once to approve the **entire change set** (no partial per-file approvals). Empty input, `yes`, wrong phrases, wrong IDs, `Ctrl+C`, or `EOF` cancel with zero filesystem changes.
+4. **`/discard`**: Discards the entire pending proposal immediately without touching any repository files.
 
-#### Write Policy, Limits, & Integrity Guarantees
+#### Write Policy, Limits, & Consistency Checks
 
 - **Supported file types (strict allowlist):** Existing regular UTF-8 files (with or without UTF-8 BOM) with extensions `.py`, `.md`, `.toml`, `.yaml`, `.yml`, `.json`, `.txt`, `.ini`, and `.cfg`.
 - **Prohibited paths & operations:**
@@ -231,14 +232,27 @@ DevPilot AMD implements a strict proposal-and-approval editing workflow. **The A
   - Rejects `.env` and all `.env.*` files (including `.env.example`), private keys, certificates, credentials/secret files, embedded private key markers, binaries, symlinks, Windows junctions/reparse points, `.git/`, `.venv/`, `node_modules/`, build/cache directories, `.gitignore`-matched paths, and files outside the verified repository root.
   - Rejects dependency manifests and lockfiles (`requirements.txt`, `requirements-*.txt`, `constraints.txt`, `poetry.lock`, `uv.lock`, `package-lock.json`, `package.json`, `yarn.lock`, `pnpm-lock.yaml`, `*.lock`).
   - Rejects mixed LF/CRLF files or standalone CR line endings so line endings are never silently normalized; preserves uniform LF or CRLF and UTF-8 BOM byte-for-byte.
-- **Exact replacement & single-file scope:** Task 06 supports **1 target file per proposal** (`max_operations_per_proposal = 8`). Each `old_text` must match **exactly once** in the target file; missing, empty, or ambiguous matches and overlapping operations are rejected.
-- **Size & diff bounds (`PatchLimits`):** `128 KB` max target/resulting file size, `4,000` chars max `old_text`, `6,000` chars max `new_text`, `12,000` chars max total proposal size, `24,000` chars max raw model response, and `300` lines / `10,000` chars max diff preview.
-- **Stale proposal protection:** Target canonical path, size, encoding/BOM/newline metadata, and SHA-256 hash are recorded at proposal creation and revalidated immediately before writing. If the target file changed on disk (or became a symlink/disallowed file), `/apply` rejects and invalidates the stale proposal instead of rebasing it.
-- **Atomic application & rollback:** Writes prepared bytes to a temporary file in the same directory, preserves file mode bits where supported, atomically replaces via `os.replace`, and re-reads the target file to verify its post-write SHA-256 hash. Because Task 06 targets one file per proposal, cross-file partial states cannot occur; if post-write hash verification detects an unexpected mismatch, DevPilot attempts an atomic rollback from captured original bytes and reports whether rollback succeeded.
-- **No automatic side effects:** Applying an edit never runs `/check`, never stages/commits/pushes via Git, and never auto-applies `/review` findings. AI-generated edits are advisory proposals and may be incomplete or incorrect—always inspect `/diff` and verify with `/check tests` manually.
+- **Exact replacement & multi-file scope (`PatchLimits`):**
+  - Up to **`5` target files** per proposal (`max_files_per_proposal = 5`), **`20` total operations** (`max_operations_per_proposal = 20`), and **`8` operations per file** (`max_operations_per_file = 8`). Existing single-file Task 06 proposals run through the same change-set engine as a 1-file set.
+  - Each `old_text` must match **exactly once** in its original file; missing, empty, duplicate, ambiguous, or overlapping operations and edits to unseen files are rejected.
+  - Size & diff bounds: `128 KB` max per file, `512 KB` max aggregate resulting bytes (`max_aggregate_resulting_bytes`), `4,000` chars max `old_text`, `6,000` chars max `new_text`, `20,000` chars max aggregate proposal text, `32,000` chars max raw model response, and `300` lines / `10,000` chars max combined diff preview.
+- **Python AST syntax & bounded reference analysis:**
+  - Uses `ast.parse` (without executing or importing any code) to verify syntax of all proposed `.py` files; any syntax error rejects the whole proposal. AST parsing checks syntax only, not runtime correctness.
+  - Performs bounded literal/AST symbol search across unmodified eligible files to surface potential remaining references and limitations—this is bounded local reference inspection, not a complete project-wide dependency graph.
+- **Stale proposal & fingerprint protection:** Records canonical path, original/proposed SHA-256 hashes, file size, platform identity (`st_dev`, `st_ino`, `st_nlink`, `st_file_attributes`, `mode`), encoding/BOM/newline metadata, and a deterministic `proposal_fingerprint`. If any target file or metadata changed on disk, `/apply` rejects and invalidates the entire proposal instead of rebasing it.
+
+#### Multi-File Transaction Safety & Limitations
+
+- **Prepare / Revalidate / Replace / Rollback sequence:**
+  1. **Prepare:** Revalidates every target and fingerprint, computes proposed bytes in memory, captures original bytes/modes in memory, writes unique same-directory temporary files (`O_EXCL`), flushes/fsyncs, preserves mode bits, and verifies every temporary file's SHA-256 hash. Any preparation failure cleans up all temp files and aborts before any original file is touched (`aborted_before_write`).
+  2. **Pre-replace revalidation:** Re-checks every original file's identity, symlink/reparse status, and original SHA-256 immediately before replacing.
+  3. **Replace & verify:** Replaces targets in deterministic order via `os.replace`, re-reading and verifying each file's post-write SHA-256 before moving to the next.
+  4. **Best-effort rollback & `Ctrl+C` (`KeyboardInterrupt`) recovery:** On any replacement failure, post-write verification failure, or `KeyboardInterrupt`, stops immediately, removes unused temp files (reporting any path whose cleanup fails), and inspects targets in reverse replacement order. Files still matching their original hash are left untouched; files matching this transaction's proposed hash are restored from captured original bytes and hash-verified; files matching neither (external modification) or failing restoration are marked uncertain and never overwritten. The proposal is invalidated after any failed, interrupted, or attempted application.
+- **IMPORTANT LIMITATIONS (Not Globally Atomic):** Standard filesystems do not provide an indivisible multi-file commit across unrelated files (`os.replace` is atomic per single file, not across an entire multi-file set). Interruption recovery handles catchable Python `KeyboardInterrupt` signals, but cannot protect against uncatchable process termination (`SIGKILL` / Task Manager kill), power loss, or concurrent external writes in the narrow interval between pre-replace revalidation and `os.replace`. DevPilot never uses `git checkout`/`reset`/`restore` to recover files.
+- **No automatic side effects:** Applying an edit never runs `/check`, never stages/commits/pushes via Git, and never auto-applies `/review` findings. Always inspect `/diff` and verify with `/check tests` manually.
 
 ```text
-You> /edit Update DEFAULT_TIMEOUT_SECONDS docstring in devpilot/providers/amd.py
+You> /edit Rename helper_fn to format_entry across helper, callers, and tests
 You> /diff
 You> /apply a1b2c3d4
 APPLY a1b2c3d4
@@ -251,7 +265,7 @@ You> /check tests
 - A system instruction is preserved at the start of every request while user and assistant turns are kept in chronological order.
 - To prevent unbounded context growth, visible history is capped at the most recent 20 messages (`DEFAULT_MAX_HISTORY_MESSAGES`), keeping user/assistant turn alignment intact.
 - Model switching validates against models returned by AMD Token Lab's `/v1/models` endpoint (cached once per session).
-- Current limitations: no persistent chat storage, repository indexing, RAG, multi-file transactional edits, or autonomous agents yet.
+- Current limitations: no persistent chat storage, repository indexing, RAG, file creation/deletion/renaming, or autonomous agents yet.
 
 #### Example Terminal Session
 
@@ -302,6 +316,6 @@ pytest
 - [x] Interactive AI coding chat (`chat` command with history, streaming, and slash commands)
 - [x] Safe read-only repository understanding (`/repo` inspection, search, Git status, and opt-in context)
 - [x] Read-only AI code review (`/review`) and allowlisted quality-check runner (`/check`)
-- [x] Safe single-file code editing with local validation, diff preview, and explicit approval (`/edit`, `/diff`, `/apply`, `/discard`)
+- [x] Safe single-file & multi-file code editing with local validation, AST syntax checks, diff preview, explicit approval, and best-effort rollback (`/edit`, `/diff`, `/apply`, `/discard`)
 - [x] Offline unit and CLI test suite
-- [ ] Multi-file edits, file creation/deletion, RAG/embeddings, and multi-step autonomous workflows
+- [ ] File creation/deletion/renaming, RAG/embeddings, and multi-step autonomous workflows

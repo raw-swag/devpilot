@@ -11,6 +11,7 @@ from unittest.mock import patch
 from devpilot.config import (
     DEFAULT_AMD_BASE_URL,
     DEFAULT_AMD_MODEL,
+    DEFAULT_EDIT_TIMEOUT_SECONDS,
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
     ConfigurationError,
     Settings,
@@ -32,6 +33,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(settings.amd_base_url, DEFAULT_AMD_BASE_URL)
         self.assertEqual(settings.amd_model, DEFAULT_AMD_MODEL)
         self.assertEqual(settings.amd_review_timeout, DEFAULT_REVIEW_TIMEOUT_SECONDS)
+        self.assertEqual(settings.amd_edit_timeout, DEFAULT_EDIT_TIMEOUT_SECONDS)
 
     def test_load_settings_from_env_file(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -99,6 +101,23 @@ class TestConfig(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp_dir:
                     with self.assertRaises(ConfigurationError):
                         load_settings(env_file=Path(tmp_dir) / ".missing")
+
+    def test_edit_timeout_loading_and_validation(self) -> None:
+        with patch.dict(os.environ, {"AMD_EDIT_TIMEOUT": "180"}, clear=True):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                settings = load_settings(env_file=Path(tmp_dir) / ".missing")
+        self.assertEqual(settings.amd_edit_timeout, 180.0)
+        self.assertEqual(settings.amd_review_timeout, DEFAULT_REVIEW_TIMEOUT_SECONDS)
+        self.assertEqual(settings.to_safe_dict()["amd_edit_timeout"], "180.0s")
+
+        for bad_val in ("0", "-5", "abc", "inf", "nan", "301"):
+            with patch.dict(os.environ, {"AMD_EDIT_TIMEOUT": bad_val}, clear=True):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    with self.assertRaises(ConfigurationError):
+                        load_settings(env_file=Path(tmp_dir) / ".missing")
+
+        with self.assertRaises(ConfigurationError):
+            Settings(amd_edit_timeout=True)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

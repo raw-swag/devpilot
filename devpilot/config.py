@@ -15,6 +15,8 @@ DEFAULT_AMD_BASE_URL = "https://api.tokenlab.amd.com/v1"
 DEFAULT_AMD_MODEL = "Qwen4-35B-A3B"
 DEFAULT_REVIEW_TIMEOUT_SECONDS = 90.0
 MAX_REVIEW_TIMEOUT_SECONDS = 300.0
+DEFAULT_EDIT_TIMEOUT_SECONDS = 120.0
+MAX_EDIT_TIMEOUT_SECONDS = 300.0
 
 
 class ConfigurationError(ValueError):
@@ -39,14 +41,19 @@ def _validate_base_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def _validate_review_timeout(value: float) -> float:
-    """Validate bounded review timeout seconds."""
+def _validate_bounded_timeout(
+    value: float,
+    *,
+    env_name: str,
+    max_seconds: float,
+) -> float:
+    """Validate bounded timeout seconds."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigurationError("AMD_REVIEW_TIMEOUT must be a number in seconds.")
+        raise ConfigurationError(f"{env_name} must be a number in seconds.")
     numeric = float(value)
-    if not math.isfinite(numeric) or numeric <= 0 or numeric > MAX_REVIEW_TIMEOUT_SECONDS:
+    if not math.isfinite(numeric) or numeric <= 0 or numeric > max_seconds:
         raise ConfigurationError(
-            f"Invalid AMD_REVIEW_TIMEOUT '{value}'. Must be > 0 and <= {MAX_REVIEW_TIMEOUT_SECONDS:.0f} seconds."
+            f"Invalid {env_name} '{value}'. Must be > 0 and <= {max_seconds:.0f} seconds."
         )
     return numeric
 
@@ -59,6 +66,7 @@ class Settings:
     amd_base_url: str = DEFAULT_AMD_BASE_URL
     amd_model: str = DEFAULT_AMD_MODEL
     amd_review_timeout: float = DEFAULT_REVIEW_TIMEOUT_SECONDS
+    amd_edit_timeout: float = DEFAULT_EDIT_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         normalized_url = _validate_base_url(self.amd_base_url)
@@ -72,8 +80,19 @@ class Settings:
         cleaned_token = _clean_env_value(self.amd_token)
         object.__setattr__(self, "amd_token", cleaned_token)
 
-        validated_review_timeout = _validate_review_timeout(self.amd_review_timeout)
+        validated_review_timeout = _validate_bounded_timeout(
+            self.amd_review_timeout,
+            env_name="AMD_REVIEW_TIMEOUT",
+            max_seconds=MAX_REVIEW_TIMEOUT_SECONDS,
+        )
         object.__setattr__(self, "amd_review_timeout", validated_review_timeout)
+
+        validated_edit_timeout = _validate_bounded_timeout(
+            self.amd_edit_timeout,
+            env_name="AMD_EDIT_TIMEOUT",
+            max_seconds=MAX_EDIT_TIMEOUT_SECONDS,
+        )
+        object.__setattr__(self, "amd_edit_timeout", validated_edit_timeout)
 
     def __repr__(self) -> str:
         token_status = "***" if self.amd_token else "None"
@@ -81,7 +100,8 @@ class Settings:
             f"Settings(amd_token={token_status!r}, "
             f"amd_base_url={self.amd_base_url!r}, "
             f"amd_model={self.amd_model!r}, "
-            f"amd_review_timeout={self.amd_review_timeout!r})"
+            f"amd_review_timeout={self.amd_review_timeout!r}, "
+            f"amd_edit_timeout={self.amd_edit_timeout!r})"
         )
 
     @property
@@ -104,7 +124,21 @@ class Settings:
             "amd_base_url": self.amd_base_url,
             "amd_model": self.amd_model,
             "amd_review_timeout": f"{self.amd_review_timeout:.1f}s",
+            "amd_edit_timeout": f"{self.amd_edit_timeout:.1f}s",
         }
+
+
+def _parse_timeout_env(env_name: str, default_seconds: float) -> float:
+    """Parse an optional numeric timeout environment variable."""
+    raw_value = _clean_env_value(os.environ.get(env_name))
+    if raw_value is None:
+        return default_seconds
+    try:
+        return float(raw_value)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Invalid {env_name} '{raw_value}'. Expected a numeric value in seconds."
+        ) from exc
 
 
 def load_settings(env_file: Optional[Path] = None) -> Settings:
@@ -120,20 +154,19 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
     token = _clean_env_value(os.environ.get("AMD_TOKEN"))
     base_url = _clean_env_value(os.environ.get("AMD_BASE_URL")) or DEFAULT_AMD_BASE_URL
     model = _clean_env_value(os.environ.get("AMD_MODEL")) or DEFAULT_AMD_MODEL
-    raw_review_timeout = _clean_env_value(os.environ.get("AMD_REVIEW_TIMEOUT"))
-    if raw_review_timeout is not None:
-        try:
-            review_timeout = float(raw_review_timeout)
-        except ValueError as exc:
-            raise ConfigurationError(
-                f"Invalid AMD_REVIEW_TIMEOUT '{raw_review_timeout}'. Expected a numeric value in seconds."
-            ) from exc
-    else:
-        review_timeout = DEFAULT_REVIEW_TIMEOUT_SECONDS
+    review_timeout = _parse_timeout_env(
+        "AMD_REVIEW_TIMEOUT",
+        DEFAULT_REVIEW_TIMEOUT_SECONDS,
+    )
+    edit_timeout = _parse_timeout_env(
+        "AMD_EDIT_TIMEOUT",
+        DEFAULT_EDIT_TIMEOUT_SECONDS,
+    )
 
     return Settings(
         amd_token=token,
         amd_base_url=base_url,
         amd_model=model,
         amd_review_timeout=review_timeout,
+        amd_edit_timeout=edit_timeout,
     )

@@ -16,12 +16,16 @@ from devpilot.repository.patches import (
     PatchLimits,
     PatchValidationError,
     StaleProposalError,
+    analyze_cross_file_references,
     apply_proposed_changes,
+    build_changeset_changes,
     build_proposed_file_change,
+    format_changeset_diff,
     generate_local_unified_diff,
     normalize_relative_edit_path,
     revalidate_proposed_change,
     validate_editable_file,
+    validate_python_syntax_ast,
 )
 
 
@@ -402,13 +406,57 @@ class TestStalenessAndAtomicApplication(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             target = root / "module.py"
-            target.write_text("value = 1\n", encoding="utf-8")
+            target.write_bytes(b"value = 1\n")
 
             change = build_proposed_file_change(
                 root,
                 [EditOperation("module.py", "value = 1", "value = 2", "Update")],
             )
 
+            # Case 1: Post-write verification reports mismatch while disk holds sha256_after ->
+            # unified recovery verifies sha256_after and restores original cleanly.
+            orig_replace = os.replace
+            orig_read_bytes = Path.read_bytes
+            replaced = False
+            post_write_read_done = False
+
+            def track_replace(src_path, dst_path):
+                nonlocal replaced
+                res = orig_replace(src_path, dst_path)
+                if Path(dst_path) == change.integrity.resolved_path:
+                    replaced = True
+                return res
+
+            def fake_post_write_mismatch(path_self: Path) -> bytes:
+                nonlocal post_write_read_done
+                data = orig_read_bytes(path_self)
+                if (
+                    replaced
+                    and not post_write_read_done
+                    and path_self == change.integrity.resolved_path
+                ):
+                    post_write_read_done = True
+                    return b"transient-read-mismatch\n"
+                return data
+
+            with (
+                patch("devpilot.repository.patches.os.replace", side_effect=track_replace),
+                patch.object(Path, "read_bytes", fake_post_write_mismatch),
+            ):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "prop1234", [change])
+
+            self.assertTrue(ctx.exception.rollback_attempted)
+            self.assertTrue(ctx.exception.rollback_succeeded)
+            self.assertEqual(ctx.exception.restored_files, ("module.py",))
+            self.assertEqual(target.read_bytes(), b"value = 1\n")
+
+            # Case 2: Actual unknown third-party bytes on disk after os.replace ->
+            # recovery refuses to overwrite unknown content and reports uncertainty.
+            fresh_change = build_proposed_file_change(
+                root,
+                [EditOperation("module.py", "value = 1", "value = 2", "Update")],
+            )
             orig_replace = os.replace
             call_count = 0
 
@@ -417,16 +465,734 @@ class TestStalenessAndAtomicApplication(unittest.TestCase):
                 call_count += 1
                 orig_replace(src_path, dst_path)
                 if call_count == 1:
-                    # Simulate unexpected post-write corruption before verification.
-                    Path(dst_path).write_text("value = CORRUPTED\n", encoding="utf-8")
+                    Path(dst_path).write_bytes(b"value = CORRUPTED\n")
 
             with patch("devpilot.repository.patches.os.replace", side_effect=corrupt_first_write):
-                with self.assertRaises(PatchApplicationError) as ctx:
-                    apply_proposed_changes(root, "prop1234", [change])
+                with self.assertRaises(PatchApplicationError) as ctx2:
+                    apply_proposed_changes(root, "prop1235", [fresh_change])
 
+            self.assertFalse(ctx2.exception.rollback_succeeded)
+            self.assertEqual(ctx2.exception.uncertain_files, ("module.py",))
+            self.assertEqual(target.read_bytes(), b"value = CORRUPTED\n")
+
+
+class TestMultiFileChangeSetAndTransactions(unittest.TestCase):
+    """Verify multi-file validation, AST checks, diff bounds, identity, and rollback."""
+
+    def test_build_changeset_groups_files_checks_ast_without_executing_and_reports_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "helper.py").write_bytes(
+                b"def old_helper():\n    raise RuntimeError('must not execute')\n"
+            )
+            (root / "caller.py").write_bytes(
+                b"from helper import old_helper\r\ndef run():\r\n    return old_helper()\r\n"
+            )
+            (root / "extra_ref.py").write_bytes(
+                b"# still mentions old_helper in docs\n"
+            )
+
+            ops = [
+                EditOperation("helper.py", "def old_helper():", "def new_helper():", "Rename def"),
+                EditOperation("./caller.py", "from helper import old_helper", "from helper import new_helper", "Update import"),
+                EditOperation("caller.py", "return old_helper()", "return new_helper()", "Update call"),
+            ]
+            changes = build_changeset_changes(root, ops)
+            self.assertEqual([c.relative_path for c in changes], ["helper.py", "caller.py"])
+            self.assertEqual(changes[1].integrity.newline_style, "\r\n")
+
+            impact = analyze_cross_file_references(root, changes)
+            self.assertTrue(impact.syntax_check.passed)
+            self.assertIn("helper.py", impact.syntax_check.checked_files)
+            self.assertIn("extra_ref.py", impact.referenced_unmodified_files)
+            self.assertTrue(any("not a complete" in lim.lower() for lim in impact.limitations))
+
+    def test_ast_syntax_error_rejects_entire_changeset_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"x = 1\n")
+            (root / "b.py").write_bytes(b"def ok():\n    return 1\n")
+
+            ops = [
+                EditOperation("a.py", "x = 1", "x = 2", "Valid edit"),
+                EditOperation("b.py", "def ok():", "def broken(:", "Invalid syntax"),
+            ]
+            with self.assertRaises(PatchValidationError) as ctx:
+                build_changeset_changes(root, ops)
+            self.assertIn("b.py", str(ctx.exception))
+            self.assertIn("line 1", str(ctx.exception))
+            self.assertEqual((root / "a.py").read_bytes(), b"x = 1\n")
+
+    def test_changeset_limits_duplicate_ops_and_combined_diff_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            for idx in range(4):
+                (root / f"f{idx}.py").write_bytes(f"val_{idx} = {idx}\n".encode("utf-8"))
+
+            # Duplicate identical operation rejected.
+            with self.assertRaises(PatchValidationError):
+                build_changeset_changes(
+                    root,
+                    [
+                        EditOperation("f0.py", "val_0 = 0", "val_0 = 1", "Op1"),
+                        EditOperation("./f0.py", "val_0 = 0", "val_0 = 2", "Dup Op2"),
+                    ],
+                )
+
+            # Max files limit enforced.
+            with self.assertRaises(PatchValidationError):
+                build_changeset_changes(
+                    root,
+                    [EditOperation(f"f{i}.py", f"val_{i} = {i}", f"val_{i} = 9", "Edit") for i in range(4)],
+                    limits=PatchLimits(max_files_per_proposal=3),
+                )
+
+            # Aggregate resulting bytes limit enforced.
+            with self.assertRaises(PatchValidationError):
+                build_changeset_changes(
+                    root,
+                    [
+                        EditOperation("f0.py", "val_0 = 0", "val_0 = '" + ("a" * 30) + "'", "Grow 0"),
+                        EditOperation("f1.py", "val_1 = 1", "val_1 = '" + ("b" * 30) + "'", "Grow 1"),
+                    ],
+                    limits=PatchLimits(max_aggregate_resulting_bytes=50),
+                )
+
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("f0.py", "val_0 = 0", "val_0 = 10", "Update f0"),
+                    EditOperation("f1.py", "val_1 = 1", "val_1 = 11", "Update f1"),
+                ],
+            )
+            combined, truncated, affected = format_changeset_diff(
+                changes,
+                limits=PatchLimits(max_diff_lines=5, max_diff_chars=500),
+            )
+            self.assertTrue(truncated)
+            self.assertIn("f1.py", affected)
+            self.assertIn("combined diff preview truncated", combined)
+
+    def test_prepare_failure_cleans_all_temp_files_and_leaves_originals_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"a = 1\n")
+            (root / "b.py").write_bytes(b"b = 1\n")
+
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("a.py", "a = 1", "a = 2", "Edit a"),
+                    EditOperation("b.py", "b = 1", "b = 2", "Edit b"),
+                ],
+            )
+
+            from devpilot.repository import patches as patches_mod
+
+            orig_create = patches_mod._create_verified_temp_file
+            count = 0
+
+            def fail_second_temp(target_path, payload, expected_sha, mode):
+                nonlocal count
+                count += 1
+                if count == 2:
+                    raise OSError("temp write failed on second file")
+                return orig_create(target_path, payload, expected_sha, mode)
+
+            with patch.object(patches_mod, "_create_verified_temp_file", side_effect=fail_second_temp):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "prep0001", changes)
+
+            self.assertEqual(ctx.exception.status, "aborted_before_write")
+            self.assertFalse(ctx.exception.rollback_attempted)
+            self.assertEqual((root / "a.py").read_bytes(), b"a = 1\n")
+            self.assertEqual((root / "b.py").read_bytes(), b"b = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_multi_file_apply_succeeds_and_rollback_restores_in_reverse_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            (root / "three.py").write_bytes(b"v3 = 1\n")
+            (root / "unrelated.py").write_bytes(b"keep = True\n")
+
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                    EditOperation("three.py", "v3 = 1", "v3 = 2", "Edit 3"),
+                ],
+            )
+
+            # Failure during replacement of two.py must stop before three.py and roll back one.py.
+            orig_replace = os.replace
+            replace_calls: list[str] = []
+
+            def fail_on_second_replace(src_path, dst_path):
+                replace_calls.append(Path(dst_path).name)
+                if len(replace_calls) == 2:
+                    raise OSError("replace failed on two.py")
+                return orig_replace(src_path, dst_path)
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=fail_on_second_replace):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "multi001", changes)
+
+            self.assertEqual(ctx.exception.status, "failed_rolled_back")
             self.assertTrue(ctx.exception.rollback_attempted)
             self.assertTrue(ctx.exception.rollback_succeeded)
-            self.assertEqual(target.read_text(encoding="utf-8"), "value = 1\n")
+            self.assertEqual(ctx.exception.changed_files, ("one.py",))
+            self.assertEqual(ctx.exception.restored_files, ("one.py",))
+            self.assertEqual(ctx.exception.uncertain_files, ())
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 1\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 1\n")
+            self.assertEqual((root / "three.py").read_bytes(), b"v3 = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+            # Now test incomplete rollback reporting when rollback itself fails.
+            changes_for_incomplete = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                    EditOperation("three.py", "v3 = 1", "v3 = 2", "Edit 3"),
+                ],
+            )
+            replace_calls.clear()
+
+            def fail_second_and_rollback(src_path, dst_path):
+                replace_calls.append(Path(dst_path).name)
+                if len(replace_calls) in {2, 3}:
+                    raise OSError("disk error during replace/rollback")
+                return orig_replace(src_path, dst_path)
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=fail_second_and_rollback):
+                with self.assertRaises(PatchApplicationError) as ctx2:
+                    apply_proposed_changes(root, "multi002", changes_for_incomplete)
+
+            self.assertEqual(ctx2.exception.status, "failed_rollback_incomplete")
+            self.assertFalse(ctx2.exception.rollback_succeeded)
+            self.assertEqual(ctx2.exception.uncertain_files, ("one.py",))
+
+            # Clean multi-file success verifies all hashes and leaves unrelated.py untouched.
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            fresh_changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                    EditOperation("three.py", "v3 = 1", "v3 = 2", "Edit 3"),
+                ],
+            )
+            result = apply_proposed_changes(root, "multi003", fresh_changes)
+            self.assertEqual(result.status, "succeeded")
+            self.assertEqual(len(result.outcomes), 3)
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 2\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 2\n")
+            self.assertEqual((root / "three.py").read_bytes(), b"v3 = 2\n")
+            self.assertEqual((root / "unrelated.py").read_bytes(), b"keep = True\n")
+
+    def test_identity_change_detected_during_revalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            target = root / "mod.py"
+            target.write_bytes(b"x = 1\n")
+            change = build_proposed_file_change(
+                root,
+                [EditOperation("mod.py", "x = 1", "x = 2", "Bump")],
+            )
+            # Replace file with identical bytes (same SHA-256) but simulated changed inode.
+            tampered_integrity = type(change.integrity)(
+                **{
+                    **change.integrity.__dict__,
+                    "st_ino": (change.integrity.st_ino or 100) + 99999,
+                }
+            )
+            tampered_change = type(change)(
+                **{
+                    **change.__dict__,
+                    "integrity": tampered_integrity,
+                }
+            )
+            with self.assertRaises(StaleProposalError):
+                revalidate_proposed_change(root, tampered_change)
+
+
+class TestInterruptSafetyAndRecovery(unittest.TestCase):
+    """Verify deterministic KeyboardInterrupt cleanup, recovery, and leftover temp reporting."""
+
+    def test_keyboard_interrupt_during_second_temp_prep_cleans_all_temps_and_preserves_originals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"a = 1\n")
+            (root / "b.py").write_bytes(b"b = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("a.py", "a = 1", "a = 2", "Edit a"),
+                    EditOperation("b.py", "b = 1", "b = 2", "Edit b"),
+                ],
+            )
+
+            from devpilot.repository import patches as patches_mod
+
+            orig_fsync = patches_mod.os.fsync
+            fsync_calls = 0
+
+            def interrupt_on_second_fsync(fd: int) -> None:
+                nonlocal fsync_calls
+                fsync_calls += 1
+                if fsync_calls == 2:
+                    raise KeyboardInterrupt
+                orig_fsync(fd)
+
+            with patch.object(patches_mod.os, "fsync", side_effect=interrupt_on_second_fsync):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "intr0001", changes)
+
+            self.assertTrue(ctx.exception.interrupted)
+            self.assertEqual(ctx.exception.status, "interrupted_before_write")
+            self.assertFalse(ctx.exception.rollback_attempted)
+            self.assertEqual(ctx.exception.changed_files, ())
+            self.assertEqual(ctx.exception.leftover_temp_files, ())
+            self.assertEqual((root / "a.py").read_bytes(), b"a = 1\n")
+            self.assertEqual((root / "b.py").read_bytes(), b"b = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_keyboard_interrupt_during_prep_with_failed_cleanup_reports_leftover_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"a = 1\n")
+            (root / "b.py").write_bytes(b"b = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("a.py", "a = 1", "a = 2", "Edit a"),
+                    EditOperation("b.py", "b = 1", "b = 2", "Edit b"),
+                ],
+            )
+
+            from devpilot.repository import patches as patches_mod
+
+            orig_fsync = patches_mod.os.fsync
+            fsync_calls = 0
+
+            def interrupt_on_second_fsync(fd: int) -> None:
+                nonlocal fsync_calls
+                fsync_calls += 1
+                if fsync_calls == 2:
+                    raise KeyboardInterrupt
+                orig_fsync(fd)
+
+            with (
+                patch.object(patches_mod.os, "fsync", side_effect=interrupt_on_second_fsync),
+                patch.object(Path, "unlink", side_effect=OSError("cannot unlink temp")),
+            ):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "intr0002", changes)
+
+            self.assertTrue(ctx.exception.interrupted)
+            self.assertEqual(ctx.exception.status, "interrupted_before_write")
+            self.assertGreaterEqual(len(ctx.exception.leftover_temp_files), 1)
+            for leftover in ctx.exception.leftover_temp_files:
+                self.assertIn(".devpilot_tmp_", leftover)
+            # Clean up manually after test.
+            for p in root.iterdir():
+                if p.name.startswith(".devpilot_tmp_"):
+                    os.unlink(p)
+
+    def test_keyboard_interrupt_before_first_replace_cleans_all_prepared_temps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"a = 1\n")
+            (root / "b.py").write_bytes(b"b = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("a.py", "a = 1", "a = 2", "Edit a"),
+                    EditOperation("b.py", "b = 1", "b = 2", "Edit b"),
+                ],
+            )
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "intr0003", changes)
+
+            self.assertTrue(ctx.exception.interrupted)
+            self.assertEqual(ctx.exception.status, "interrupted_before_write")
+            self.assertFalse(ctx.exception.rollback_attempted)
+            self.assertEqual((root / "a.py").read_bytes(), b"a = 1\n")
+            self.assertEqual((root / "b.py").read_bytes(), b"b = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_keyboard_interrupt_after_os_replace_before_bookkeeping_recovers_changed_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                ],
+            )
+
+            orig_replace = os.replace
+            calls = 0
+
+            def replace_then_interrupt(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                orig_replace(src_path, dst_path)
+                if calls == 1:
+                    # Simulate Ctrl+C right after os.replace succeeded on one.py, before bookkeeping.
+                    raise KeyboardInterrupt
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=replace_then_interrupt):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "intr0004", changes)
+
+            self.assertTrue(ctx.exception.interrupted)
+            self.assertEqual(ctx.exception.status, "interrupted_rolled_back")
+            self.assertTrue(ctx.exception.rollback_attempted)
+            self.assertTrue(ctx.exception.rollback_succeeded)
+            self.assertEqual(ctx.exception.changed_files, ("one.py",))
+            self.assertEqual(ctx.exception.restored_files, ("one.py",))
+            self.assertEqual(ctx.exception.uncertain_files, ())
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 1\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_keyboard_interrupt_before_second_replace_restores_first_and_cleans_unused_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                ],
+            )
+
+            orig_replace = os.replace
+            calls = 0
+
+            def interrupt_on_second_replace(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise KeyboardInterrupt
+                return orig_replace(src_path, dst_path)
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=interrupt_on_second_replace):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "intr0005", changes)
+
+            self.assertTrue(ctx.exception.interrupted)
+            self.assertEqual(ctx.exception.status, "interrupted_rolled_back")
+            self.assertTrue(ctx.exception.rollback_succeeded)
+            self.assertEqual(ctx.exception.restored_files, ("one.py",))
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 1\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_interrupted_recovery_skips_third_party_modified_file_and_partial_recovery_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            (root / "three.py").write_bytes(b"v3 = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                    EditOperation("three.py", "v3 = 1", "v3 = 2", "Edit 3"),
+                ],
+            )
+
+            # Case A: one.py and two.py replaced; external process writes unknown bytes to three.py;
+            # Ctrl+C triggers on three.py -> one.py & two.py restored in reverse order, three.py NOT overwritten.
+            orig_replace = os.replace
+            calls = 0
+
+            def external_edit_then_interrupt(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    (root / "three.py").write_bytes(b"EXTERNAL_THIRD_PARTY = True\n")
+                    raise KeyboardInterrupt
+                return orig_replace(src_path, dst_path)
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=external_edit_then_interrupt):
+                with self.assertRaises(PatchApplicationError) as ctx_a:
+                    apply_proposed_changes(root, "intr0006", changes)
+
+            self.assertEqual(ctx_a.exception.status, "interrupted_rollback_incomplete")
+            self.assertFalse(ctx_a.exception.rollback_succeeded)
+            self.assertEqual(ctx_a.exception.restored_files, ("two.py", "one.py"))
+            self.assertEqual(ctx_a.exception.uncertain_files, ("three.py",))
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 1\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 1\n")
+            self.assertEqual((root / "three.py").read_bytes(), b"EXTERNAL_THIRD_PARTY = True\n")
+
+            # Case B: recovery fails for one.py while two.py still restores cleanly.
+            (root / "three.py").write_bytes(b"v3 = 1\n")
+            fresh_changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                    EditOperation("three.py", "v3 = 1", "v3 = 2", "Edit 3"),
+                ],
+            )
+            calls = 0
+
+            def fail_restore_of_one(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    raise KeyboardInterrupt
+                if calls == 5:
+                    # During recovery: call 4 restores two.py, call 5 attempts to restore one.py.
+                    raise OSError("recovery failure on one.py")
+                return orig_replace(src_path, dst_path)
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=fail_restore_of_one):
+                with self.assertRaises(PatchApplicationError) as ctx_b:
+                    apply_proposed_changes(root, "intr0007", fresh_changes)
+
+            self.assertEqual(ctx_b.exception.status, "interrupted_rollback_incomplete")
+            self.assertFalse(ctx_b.exception.rollback_succeeded)
+            self.assertEqual(ctx_b.exception.restored_files, ("two.py",))
+            self.assertEqual(ctx_b.exception.uncertain_files, ("one.py",))
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 1\n")
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 2\n")
+            self.assertEqual((root / "three.py").read_bytes(), b"v3 = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+
+class TestTransactionIntegrityAndCleanupReporting(unittest.TestCase):
+    """Verify Task 07.2 per-target revalidation, hash-aware recovery, and cleanup tracking."""
+
+    def test_later_target_modified_after_first_replace_is_preserved_and_earlier_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                ],
+            )
+
+            orig_replace = os.replace
+            calls = 0
+
+            def mutate_two_after_one_replaced(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                res = orig_replace(src_path, dst_path)
+                if calls == 1:
+                    # External process modifies two.py right after one.py is replaced.
+                    (root / "two.py").write_bytes(b"EXTERNAL_TWO = 999\n")
+                return res
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=mutate_two_after_one_replaced):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "race0001", changes)
+
+            self.assertEqual(ctx.exception.status, "failed_rollback_incomplete")
+            self.assertTrue(ctx.exception.rollback_attempted)
+            self.assertFalse(ctx.exception.rollback_succeeded)
+            self.assertEqual(ctx.exception.restored_files, ("one.py",))
+            self.assertEqual(ctx.exception.uncertain_files, ("two.py",))
+            self.assertEqual(ctx.exception.leftover_temp_files, ())
+            self.assertEqual((root / "one.py").read_bytes(), b"v1 = 1\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"EXTERNAL_TWO = 999\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_ordinary_rollback_preserves_third_party_edit_on_already_replaced_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                ],
+            )
+
+            orig_replace = os.replace
+            calls = 0
+
+            def tamper_one_then_fail_two(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return orig_replace(src_path, dst_path)
+                if calls == 2:
+                    # Third party overwrites one.py before two.py fails replacement.
+                    (root / "one.py").write_bytes(b"THIRD_PARTY_ON_ONE\n")
+                    raise OSError("replace failed on two.py")
+                return orig_replace(src_path, dst_path)
+
+            with patch("devpilot.repository.patches.os.replace", side_effect=tamper_one_then_fail_two):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "ord0001", changes)
+
+            self.assertEqual(ctx.exception.status, "failed_rollback_incomplete")
+            self.assertFalse(ctx.exception.rollback_succeeded)
+            self.assertEqual(ctx.exception.uncertain_files, ("one.py",))
+            self.assertEqual((root / "one.py").read_bytes(), b"THIRD_PARTY_ON_ONE\n")
+            self.assertEqual((root / "two.py").read_bytes(), b"v2 = 1\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_recovery_rechecks_target_hash_immediately_before_rollback_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                ],
+            )
+
+            from devpilot.repository import patches as patches_mod
+
+            orig_replace = os.replace
+            orig_create_tmp = patches_mod._create_verified_temp_file
+            prep_done = False
+
+            def fail_second_replace(src_path, dst_path):
+                nonlocal prep_done
+                if Path(dst_path).name == "two.py":
+                    prep_done = True
+                    raise OSError("fail on two.py")
+                return orig_replace(src_path, dst_path)
+
+            def mutate_one_while_creating_rollback_temp(
+                target_path, payload, expected_sha256, mode, *, temp_tracker=None
+            ):
+                tmp = orig_create_tmp(
+                    target_path, payload, expected_sha256, mode, temp_tracker=temp_tracker
+                )
+                if prep_done and Path(target_path).name == "one.py":
+                    # External change happens AFTER initial recovery hash check & rollback temp creation,
+                    # right before rollback os.replace runs.
+                    (root / "one.py").write_bytes(b"EXTERNAL_DURING_ROLLBACK_PREP\n")
+                return tmp
+
+            with (
+                patch("devpilot.repository.patches.os.replace", side_effect=fail_second_replace),
+                patch.object(
+                    patches_mod,
+                    "_create_verified_temp_file",
+                    side_effect=mutate_one_while_creating_rollback_temp,
+                ),
+            ):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "rbrecheck1", changes)
+
+            self.assertEqual(ctx.exception.status, "failed_rollback_incomplete")
+            self.assertFalse(ctx.exception.rollback_succeeded)
+            self.assertEqual(ctx.exception.restored_files, ())
+            self.assertEqual(ctx.exception.uncertain_files, ("one.py",))
+            self.assertEqual((root / "one.py").read_bytes(), b"EXTERNAL_DURING_ROLLBACK_PREP\n")
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".devpilot_tmp_")], [])
+
+    def test_stale_pre_replace_abort_reports_leftover_temp_path_on_cleanup_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "a.py").write_bytes(b"a = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [EditOperation("a.py", "a = 1", "a = 2", "Edit a")],
+            )
+
+            from devpilot.repository import patches as patches_mod
+
+            orig_verify = patches_mod._verify_target_before_replace
+
+            def make_stale_in_final_check(repo_root_arg, change_arg):
+                (root / "a.py").write_bytes(b"a = 999\n")
+                return orig_verify(repo_root_arg, change_arg)
+
+            with (
+                patch.object(
+                    patches_mod,
+                    "_verify_target_before_replace",
+                    side_effect=make_stale_in_final_check,
+                ),
+                patch.object(Path, "unlink", side_effect=OSError("locked temp")),
+            ):
+                with self.assertRaises(StaleProposalError) as ctx:
+                    apply_proposed_changes(root, "staleleft1", changes)
+
+            self.assertEqual(len(ctx.exception.leftover_temp_files), 1)
+            self.assertIn(".devpilot_tmp_", ctx.exception.leftover_temp_files[0])
+            self.assertEqual((root / "a.py").read_bytes(), b"a = 999\n")
+            for p in root.iterdir():
+                if p.name.startswith(".devpilot_tmp_"):
+                    os.unlink(p)
+
+    def test_rollback_temp_cleanup_failure_reports_exact_leftover_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "one.py").write_bytes(b"v1 = 1\n")
+            (root / "two.py").write_bytes(b"v2 = 1\n")
+            changes = build_changeset_changes(
+                root,
+                [
+                    EditOperation("one.py", "v1 = 1", "v1 = 2", "Edit 1"),
+                    EditOperation("two.py", "v2 = 1", "v2 = 2", "Edit 2"),
+                ],
+            )
+
+            orig_replace = os.replace
+            orig_unlink = Path.unlink
+            calls = 0
+
+            def fail_two_and_rollback_one(src_path, dst_path):
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    raise OSError("replace failed")
+                return orig_replace(src_path, dst_path)
+
+            def fail_rollback_unlink(path_self: Path, *args, **kwargs):
+                if path_self.name.startswith(".devpilot_tmp_"):
+                    raise OSError("cannot remove rollback temp")
+                return orig_unlink(path_self, *args, **kwargs)
+
+            with (
+                patch("devpilot.repository.patches.os.replace", side_effect=fail_two_and_rollback_one),
+                patch.object(Path, "unlink", fail_rollback_unlink),
+            ):
+                with self.assertRaises(PatchApplicationError) as ctx:
+                    apply_proposed_changes(root, "rbleft1", changes)
+
+            self.assertEqual(ctx.exception.status, "failed_rollback_incomplete")
+            self.assertEqual(ctx.exception.uncertain_files, ("one.py",))
+            # At least two.py's unused prep temp and one.py's rollback temp could not be unlinked.
+            self.assertGreaterEqual(len(ctx.exception.leftover_temp_files), 2)
+            for p in ctx.exception.leftover_temp_files:
+                self.assertIn(".devpilot_tmp_", p)
+            for p in root.iterdir():
+                if p.name.startswith(".devpilot_tmp_"):
+                    os.unlink(p)
 
 
 if __name__ == "__main__":

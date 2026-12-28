@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Optional
+
 import typer
 from rich.console import Console
 from rich.text import Text
@@ -12,15 +15,28 @@ from devpilot.core import (
     ChatSession,
     ModelValidationError,
     SlashCommand,
+    parse_repo_subcommand,
     parse_slash_command,
 )
 from devpilot.providers import AMDTokenLabProvider, ProviderError
+from devpilot.repository import (
+    RepositoryContextService,
+    RepositoryError,
+    RepositoryRoot,
+    inspect_git_status,
+    resolve_repository_root,
+    search_repository,
+)
 from devpilot.utils import (
     render_error,
+    render_git_status,
     render_help,
     render_history,
     render_info,
     render_models_table,
+    render_repo_files,
+    render_repo_summary,
+    render_search_results,
     render_welcome_banner,
 )
 
@@ -65,10 +81,90 @@ def models() -> None:
     )
 
 
+def _handle_repo_command(
+    arg: Optional[str],
+    session: ChatSession,
+    repo_root: Optional[RepositoryRoot],
+) -> None:
+    """Execute read-only /repo subcommands without invoking the LLM."""
+    if session.repo_service is None or repo_root is None:
+        render_error(error_console, "No repository is selected for this session.")
+        return
+
+    subcommand, remainder = parse_repo_subcommand(arg)
+
+    if subcommand == "on":
+        session.enable_repo_context()
+        render_info(
+            console,
+            f"Repository context enabled for {repo_root.path}. "
+            "Bounded local excerpts will be attached to subsequent prompts.",
+        )
+        return
+
+    if subcommand == "off":
+        session.disable_repo_context()
+        render_info(console, "Repository context disabled.")
+        return
+
+    if subcommand == "summary":
+        discovery = session.repo_service.discover()
+        git_summary = inspect_git_status(
+            repo_root.path,
+            include_diff=False,
+            limits=session.repo_service.limits,
+        )
+        render_repo_summary(
+            console,
+            repo_root,
+            discovery,
+            git_summary,
+            context_enabled=session.repo_context_enabled,
+        )
+        return
+
+    if subcommand == "status":
+        git_summary = inspect_git_status(
+            repo_root.path,
+            include_diff=False,
+            limits=session.repo_service.limits,
+        )
+        render_git_status(console, git_summary)
+        return
+
+    if subcommand == "files":
+        discovery = session.repo_service.discover()
+        render_repo_files(console, discovery)
+        return
+
+    if subcommand == "search":
+        if not remainder:
+            render_error(error_console, "Usage: /repo search QUERY")
+            return
+        try:
+            results = search_repository(
+                repo_root.path,
+                remainder,
+                limits=session.repo_service.limits,
+            )
+        except RepositoryError as exc:
+            render_error(error_console, str(exc))
+            return
+        render_search_results(console, results)
+        return
+
+    render_error(
+        error_console,
+        f"Unknown /repo subcommand '{subcommand}'. "
+        "Valid usage: /repo [status|files|search QUERY|on|off]",
+    )
+
+
 def _handle_slash_command(
     command: SlashCommand,
     session: ChatSession,
     base_url: str,
+    repo_root: Optional[RepositoryRoot] = None,
 ) -> bool:
     """Execute a terminal slash command. Return False when the session should exit."""
     if command.name in {"/exit", "/quit"}:
@@ -94,6 +190,10 @@ def _handle_slash_command(
             max_history_messages=session.conversation.max_history_messages,
             truncated_count=session.conversation.truncated_count,
         )
+        return True
+
+    if command.name == "/repo":
+        _handle_repo_command(command.arg, session, repo_root)
         return True
 
     if command.name == "/model":
@@ -177,21 +277,35 @@ def chat(
         "--stream/--no-stream",
         help="Stream assistant responses incrementally when supported.",
     ),
+    repo: Optional[Path] = typer.Option(
+        None,
+        "--repo",
+        help="Repository directory to inspect (defaults to current working directory).",
+    ),
 ) -> None:
     """Start an interactive terminal chat session with AMD Token Lab."""
     try:
         settings = load_settings()
         provider = AMDTokenLabProvider(settings=settings)
-    except (ConfigurationError, ProviderError) as exc:
+        repo_root = resolve_repository_root(repo)
+    except (ConfigurationError, ProviderError, RepositoryError) as exc:
         render_error(error_console, str(exc))
         raise typer.Exit(code=1) from exc
 
-    session = ChatSession(provider=provider, active_model=settings.amd_model)
+    repo_service = RepositoryContextService(repo_root.path)
+    session = ChatSession(
+        provider=provider,
+        active_model=settings.amd_model,
+        repo_service=repo_service,
+        repo_context_enabled=False,
+    )
     render_welcome_banner(
         console,
         model=session.active_model,
         base_url=settings.amd_base_url,
         streaming=stream,
+        repo_root=repo_root.path,
+        repo_context_enabled=session.repo_context_enabled,
     )
 
     while True:
@@ -211,6 +325,7 @@ def chat(
                 command,
                 session,
                 settings.amd_base_url,
+                repo_root=repo_root,
             )
             if not should_continue:
                 break
@@ -218,7 +333,7 @@ def chat(
 
         try:
             _run_chat_turn(session, raw_input, stream=stream)
-        except (ProviderError, ValueError) as exc:
+        except (ProviderError, RepositoryError, ValueError) as exc:
             render_error(error_console, str(exc))
 
 

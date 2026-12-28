@@ -10,5 +10,5 @@ DevPilot AMD uses a modular package structure under `devpilot/` so provider clie
 - `devpilot/providers/`: OpenAI-compatible LLM provider adapters (starting with AMD Token Lab, including streaming support).
 - `devpilot/agents/`: Task-focused coding, debugging, review, and test-generation agents.
 - `devpilot/tools/`: Safe developer tools (file inspection, test execution, diff helpers).
-- `devpilot/repository/`: Codebase traversal, Git history/status analysis, and RAG indexing.
+- `devpilot/repository/`: Read-only repository root validation (`safety.py`), bounded file discovery and source reading (`discovery.py`), literal/symbol search (`search.py`), allowlisted read-only Git inspection (`git_ops.py`), and ranked untrusted context packaging (`context.py`).
 - `devpilot/utils/`: Shared terminal formatting and rendering helpers (`terminal.py`).

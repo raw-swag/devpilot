@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from pathlib import Path
+from typing import Optional, Sequence
 
 from rich.console import Console
 from rich.panel import Panel
@@ -11,6 +12,10 @@ from rich.text import Text
 
 from devpilot import __display_name__, __version__
 from devpilot.providers.base import ChatMessage, ModelInfo
+from devpilot.repository.discovery import DiscoveryResult
+from devpilot.repository.git_ops import GitStatusSummary
+from devpilot.repository.safety import RepositoryRoot
+from devpilot.repository.search import SearchResponse
 
 
 def render_welcome_banner(
@@ -19,6 +24,8 @@ def render_welcome_banner(
     model: str,
     base_url: str,
     streaming: bool,
+    repo_root: Optional[Path] = None,
+    repo_context_enabled: bool = False,
 ) -> None:
     """Render a concise welcome panel for interactive chat."""
     mode = "streaming" if streaming else "standard"
@@ -27,8 +34,12 @@ def render_welcome_banner(
     body.append(f"{model}\n", style="cyan")
     body.append("Endpoint: ", style="bold")
     body.append(f"{base_url} ({mode})\n", style="dim")
+    if repo_root is not None:
+        repo_state = "on" if repo_context_enabled else "off"
+        body.append("Repository: ", style="bold")
+        body.append(f"{repo_root} (context: {repo_state})\n", style="dim")
     body.append("Commands: ", style="bold")
-    body.append("/help, /model, /history, /clear, /exit", style="green")
+    body.append("/help, /model, /repo, /history, /clear, /exit", style="green")
 
     console.print(
         Panel(
@@ -50,6 +61,11 @@ def render_help(console: Console) -> None:
     table.add_row("/clear", "Clear session history while keeping the active model")
     table.add_row("/model", "Show the active model and available verified models")
     table.add_row("/model MODEL_ID", "Switch to a verified model returned by AMD Token Lab")
+    table.add_row("/repo", "Show repository root, file counts, and Git summary")
+    table.add_row("/repo status", "Show read-only Git branch, status, and diff stats")
+    table.add_row("/repo files", "Show bounded summary of eligible project files")
+    table.add_row("/repo search QUERY", "Search eligible files for text or symbols")
+    table.add_row("/repo on | off", "Enable or disable repository context for chat turns")
     table.add_row("/history", "Display the current session conversation history")
     table.add_row("/exit", "Exit the chat session (also supports Ctrl+C or EOF)")
 
@@ -122,3 +138,129 @@ def render_info(console: Console, message: str) -> None:
     text = Text()
     text.append(message, style="yellow")
     console.print(text)
+
+
+def render_git_status(console: Console, git_summary: GitStatusSummary) -> None:
+    """Render read-only Git branch, status, and diff summary safely."""
+    if not git_summary.available:
+        render_info(console, f"Git unavailable: {git_summary.error or 'not found'}")
+        return
+    if not git_summary.is_git_repo:
+        render_info(console, git_summary.error or "Directory is not a Git repository.")
+        return
+
+    body = Text()
+    body.append("Branch: ", style="bold")
+    body.append(f"{git_summary.branch or 'unknown'}\n", style="cyan")
+    body.append(
+        f"Changed: {len(git_summary.changed_files)} | "
+        f"Untracked: {len(git_summary.untracked_files)}\n"
+    )
+    if git_summary.changed_files:
+        body.append("\nChanged files:\n", style="bold")
+        for item in git_summary.changed_files[:25]:
+            body.append(f"  {item}\n")
+    if git_summary.untracked_files:
+        body.append("\nUntracked files:\n", style="bold")
+        for item in git_summary.untracked_files[:25]:
+            body.append(f"  ?? {item}\n")
+    if git_summary.diff_stat:
+        body.append(f"\n{git_summary.diff_stat}\n")
+    if not git_summary.changed_files and not git_summary.untracked_files:
+        body.append("Working tree is clean.")
+
+    console.print(Panel(body, title="[bold]Git Status (Read-Only)[/bold]", expand=False))
+
+
+def render_repo_summary(
+    console: Console,
+    repo_root: RepositoryRoot,
+    discovery: DiscoveryResult,
+    git_summary: GitStatusSummary,
+    *,
+    context_enabled: bool,
+) -> None:
+    """Render repository root, file counts, Git state, and context toggle status."""
+    body = Text()
+    body.append("Root: ", style="bold")
+    body.append(f"{repo_root.path}\n", style="cyan")
+    body.append("Context in chat: ", style="bold")
+    body.append("on\n" if context_enabled else "off (enable with /repo on)\n", style="green" if context_enabled else "yellow")
+    body.append("Eligible files: ", style="bold")
+    trunc = " (limit reached)" if discovery.truncated else ""
+    body.append(f"{len(discovery.included_files)}{trunc} | Excluded: {discovery.excluded_count}\n")
+    if git_summary.available and git_summary.is_git_repo:
+        body.append("Git: ", style="bold")
+        body.append(
+            f"branch={git_summary.branch or 'unknown'}, "
+            f"changed={len(git_summary.changed_files)}, "
+            f"untracked={len(git_summary.untracked_files)}"
+        )
+    else:
+        body.append("Git: ", style="bold")
+        body.append(git_summary.error or "Not a Git repository")
+
+    console.print(Panel(body, title="[bold]Repository Overview[/bold]", expand=False))
+
+
+def render_repo_files(
+    console: Console,
+    discovery: DiscoveryResult,
+    *,
+    max_display: int = 50,
+) -> None:
+    """Render a bounded list of discovered eligible repository files."""
+    if not discovery.included_files:
+        render_info(console, "No eligible text files discovered under this repository.")
+        return
+
+    table = Table(title="Eligible Repository Files")
+    table.add_column("Path", style="cyan")
+    table.add_column("Size (bytes)", justify="right", style="magenta")
+
+    for item in discovery.included_files[:max_display]:
+        table.add_row(item.relative_path, str(item.size_bytes))
+
+    console.print(table)
+    shown = min(len(discovery.included_files), max_display)
+    console.print(
+        f"Showing {shown} of {len(discovery.included_files)} eligible file(s) "
+        f"(excluded: {discovery.excluded_count})."
+    )
+
+
+def render_search_results(console: Console, response: SearchResponse) -> None:
+    """Render bounded repository search results safely as plain text."""
+    if not response.matches:
+        render_info(
+            console,
+            f"No matches found for '{response.query}' across {response.searched_files} file(s).",
+        )
+        return
+
+    for match in response.matches:
+        header = Text()
+        tag = " [symbol]" if match.is_symbol_match else ""
+        header.append(f"{match.relative_path}:{match.line_number}{tag}", style="bold cyan")
+        console.print(header)
+
+        start_num = match.line_number - len(match.context_before)
+        for offset, ctx in enumerate(match.context_before):
+            line = Text()
+            line.append(f"  {start_num + offset}: {ctx}", style="dim")
+            console.print(line)
+
+        hit = Text()
+        hit.append(f"> {match.line_number}: {match.line_text}", style="bold green")
+        console.print(hit)
+
+        for offset, ctx in enumerate(match.context_after, start=1):
+            line = Text()
+            line.append(f"  {match.line_number + offset}: {ctx}", style="dim")
+            console.print(line)
+
+    trunc_note = " (truncated)" if response.truncated else ""
+    console.print(
+        f"Showing {len(response.matches)} of {response.total_matches_found} match(es) "
+        f"across {response.searched_files} file(s){trunc_note}."
+    )

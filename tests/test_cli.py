@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
@@ -178,6 +180,77 @@ class TestCLI(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 0)
         self.assertIn("Goodbye!", result.output)
+
+    def test_chat_repo_commands_and_context_toggle_without_leaking_secrets(self) -> None:
+        secret = "cli-secret-token-123"
+        mock_settings = Settings(amd_token=secret, amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.stream_chat_completion.return_value = iter(["Found sample_fn."])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / ".env").write_text("AMD_TOKEN=do_not_expose_me\n", encoding="utf-8")
+            (root / "sample.py").write_text(
+                "def sample_fn():\n    return 42\n",
+                encoding="utf-8",
+            )
+
+            scripted_input = "\n".join(
+                [
+                    "/repo",
+                    "/repo files",
+                    "/repo status",
+                    "/repo search sample_fn",
+                    "/repo on",
+                    "What does sample_fn return?",
+                    "/repo off",
+                    "/repo invalid",
+                    "/exit",
+                ]
+            ) + "\n"
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input=scripted_input,
+                )
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("Repository Overview", result.output)
+        self.assertIn("sample.py", result.output)
+        self.assertIn("sample_fn", result.output)
+        self.assertIn("Repository context enabled", result.output)
+        self.assertIn("Found sample_fn.", result.output)
+        self.assertIn("Repository context disabled", result.output)
+        self.assertIn("Unknown /repo subcommand", result.output)
+        self.assertNotIn(secret, result.output)
+        self.assertNotIn("do_not_expose_me", result.output)
+
+        # Only the genuine prompt was sent to the model; /repo commands were not.
+        mock_provider.stream_chat_completion.assert_called_once()
+        sent_messages = mock_provider.stream_chat_completion.call_args.args[0]
+        self.assertTrue(
+            any("UNTRUSTED REPOSITORY REFERENCE DATA" in m.content for m in sent_messages)
+        )
+
+    def test_chat_invalid_repo_path_exits_cleanly(self) -> None:
+        mock_settings = Settings(amd_token="cli-secret-token-123", amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            missing = Path(tmp_dir) / "missing_dir"
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+            ):
+                result = self.runner.invoke(app, ["chat", "--repo", str(missing)])
+
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("does not exist", result.output)
 
 
 if __name__ == "__main__":

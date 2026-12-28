@@ -6,6 +6,7 @@ from devpilot.core.chat import (
     ChatSession,
     ModelValidationError,
     SlashCommand,
+    parse_repo_subcommand,
     parse_slash_command,
 )
 from devpilot.core.conversation import (
@@ -21,5 +22,6 @@ __all__ = [
     "DEFAULT_SYSTEM_PROMPT",
     "ModelValidationError",
     "SlashCommand",
+    "parse_repo_subcommand",
     "parse_slash_command",
 ]

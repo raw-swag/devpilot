@@ -44,7 +44,13 @@ DevPilotAMD/
 │   │   └── amd.py        # AMD Token Lab OpenAI-compatible provider client
 │   ├── agents/           # Specialized coding and review agents
 │   ├── tools/            # Developer tools and command/file helpers
-│   ├── repository/       # Repository indexing, git analysis, and RAG
+│   ├── repository/
+│   │   ├── __init__.py
+│   │   ├── safety.py     # Root validation, path confinement, secret/binary filters
+│   │   ├── discovery.py  # Bounded file discovery and source reading
+│   │   ├── search.py     # Literal text and lightweight symbol search
+│   │   ├── git_ops.py    # Read-only Git status and diff inspection
+│   │   └── context.py    # Repository context ranking and untrusted framing
 │   └── utils/
 │       ├── __init__.py
 │       └── terminal.py   # Reusable Rich terminal rendering helpers
@@ -134,7 +140,42 @@ Streaming responses are enabled by default using AMD Token Lab's OpenAI-compatib
 | `/model` | Show the active model and available verified models |
 | `/model MODEL_ID` | Validate and switch to a model returned by AMD Token Lab |
 | `/history` | Print the current session conversation transcript |
+| `/repo` | Show repository root, file counts, and Git summary |
+| `/repo status` | Show read-only Git branch, working-tree status, and diff stats |
+| `/repo files` | Show a bounded table of eligible discovered project files |
+| `/repo search QUERY` | Search eligible files for literal text and common declarations |
+| `/repo on` | Enable bounded local repository context for subsequent questions |
+| `/repo off` | Disable repository context for subsequent questions |
 | `/exit` | Exit the chat session (also supports `Ctrl+C` and `EOF`) |
+
+### Safe Repository Understanding (Read-Only)
+
+DevPilot AMD defaults to inspecting the current working directory (resolving to the Git top-level directory when available, or staying strictly within the explicit `--repo PATH` directory). Repository context in chat is **off by default** and is only sent to AMD Token Lab when you explicitly enable `/repo on`.
+
+```powershell
+.\.venv\Scripts\python.exe -m devpilot.main chat --repo C:\path\to\project
+```
+
+#### Filtering, Bounds, & Security Boundaries
+
+- **Exclusions:** Always skips `.git/`, `.venv/`, `venv/`, `node_modules/`, `__pycache__/`, `dist/`, `build/`, cache directories, `.gitignore` matches, symlinks/junctions escaping the root, binary files, and sensitive files (`.env`, `.env.*` except `.env.example`, `*.pem`, `*.key`, `id_rsa*`, `credentials.*`, `secrets.*`, and private key blocks).
+- **Path confinement:** Rejects `../` traversal, external absolute paths, and symlink escapes.
+- **Default limits (`RepositoryLimits`):** Up to `500` discovered files, `128 KB` per file, `200` lines / `12,000` chars per source excerpt, `25` search hits (`8,000` chars), `12,000` chars for Git output, and `16,000` chars total per prompt context.
+- **Read-only Git:** Runs only fixed allowlisted Git subcommands (`shell=False`, `5.0s` timeout) with explicit `cwd` at the repository root and excludes secret/binary diffs.
+- **Untrusted data framing:** Repository excerpts are injected per request inside explicit `[UNTRUSTED REPOSITORY REFERENCE DATA]` markers rather than stored in conversation history or elevated to system instructions.
+- **Known limitations:** Search uses literal case-insensitive substring matching plus lightweight Python/JS/TS declaration regexes (not full AST/LSP resolution), and there is no persistent index, RAG vector store, file editing, or code execution yet.
+
+#### Example Repository Workflow
+
+```text
+You> /repo
+You> /repo status
+You> /repo search load_settings
+You> /repo on
+You> Where is configuration loaded and how are secrets redacted?
+You> /repo off
+You> /exit
+```
 
 #### Conversation History & Limitations
 
@@ -191,5 +232,6 @@ pytest
 - [x] AMD Token Lab provider integration (`devpilot.providers`, including streaming)
 - [x] Model discovery CLI command (`models`)
 - [x] Interactive AI coding chat (`chat` command with history, streaming, and slash commands)
+- [x] Safe read-only repository understanding (`/repo` inspection, search, Git status, and opt-in context)
 - [x] Offline unit and CLI test suite
-- [ ] Repository understanding, git analysis, tools, agents, and RAG
+- [ ] File editing, RAG/embeddings, and autonomous developer agents

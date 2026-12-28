@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from devpilot.core import (
     ChatSession,
     ModelValidationError,
     SlashCommand,
+    parse_repo_subcommand,
     parse_slash_command,
 )
 from devpilot.providers import (
@@ -17,6 +20,7 @@ from devpilot.providers import (
     ProviderAPIError,
     ProviderConnectionError,
 )
+from devpilot.repository import RepositoryContextService, RepositoryError
 
 
 class TestSlashCommandParsing(unittest.TestCase):
@@ -35,6 +39,15 @@ class TestSlashCommandParsing(unittest.TestCase):
         )
         self.assertEqual(parse_slash_command("/history"), SlashCommand("/history", None))
         self.assertEqual(parse_slash_command("/exit"), SlashCommand("/exit", None))
+        self.assertEqual(
+            parse_slash_command("/repo search authenticate"),
+            SlashCommand("/repo", "search authenticate"),
+        )
+        self.assertEqual(parse_repo_subcommand(None), ("summary", None))
+        self.assertEqual(
+            parse_repo_subcommand("search my_func"),
+            ("search", "my_func"),
+        )
 
 
 class TestChatSession(unittest.TestCase):
@@ -147,6 +160,53 @@ class TestChatSession(unittest.TestCase):
 
         self.assertEqual(len(session.conversation), 0)
         self.assertEqual(session.active_model, "Verified-Alt-Model")
+
+    def test_repo_context_disabled_by_default_and_not_persisted_in_history(self) -> None:
+        provider = self._mock_provider()
+        provider.chat_completion.return_value = ChatResponse(
+            content="Reply",
+            model="Qwen4-35B-A3B",
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "auth.py").write_text("def login():\n    return True\n", encoding="utf-8")
+            repo_service = RepositoryContextService(root)
+
+            session = ChatSession(
+                provider=provider,
+                active_model="Qwen4-35B-A3B",
+                repo_service=repo_service,
+            )
+            self.assertFalse(session.repo_context_enabled)
+
+            # Ordinary chat without enabling repo context sends only system + user.
+            session.send_message("Where is login?", stream=False)
+            first_msgs = provider.chat_completion.call_args_list[0].args[0]
+            self.assertEqual([m.role for m in first_msgs], ["system", "user"])
+
+            # Enable repo context: bounded untrusted context is injected per request,
+            # not stored in Conversation history, and not duplicated across turns.
+            session.enable_repo_context()
+            session.send_message("Where is login?", stream=False)
+            second_msgs = provider.chat_completion.call_args_list[1].args[0]
+            self.assertEqual(
+                [m.role for m in second_msgs],
+                ["system", "user", "assistant", "user", "user"],
+            )
+            self.assertIn("UNTRUSTED REPOSITORY REFERENCE DATA", second_msgs[3].content)
+            self.assertIn("auth.py", second_msgs[3].content)
+            self.assertEqual(second_msgs[4].content, "Where is login?")
+            # History only holds clean user/assistant turns (2 turns = 4 messages).
+            self.assertEqual(len(session.conversation), 4)
+
+            session.disable_repo_context()
+            self.assertFalse(session.repo_context_enabled)
+
+    def test_enable_repo_context_without_service_raises(self) -> None:
+        provider = self._mock_provider()
+        session = ChatSession(provider=provider, active_model="Qwen4-35B-A3B")
+        with self.assertRaises(RepositoryError):
+            session.enable_repo_context()
 
 
 if __name__ == "__main__":

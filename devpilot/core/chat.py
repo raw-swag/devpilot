@@ -12,6 +12,8 @@ from devpilot.providers.base import (
     ModelInfo,
     ProviderAPIError,
 )
+from devpilot.repository.context import RepositoryContextService
+from devpilot.repository.safety import RepositoryError
 
 
 class ModelValidationError(ValueError):
@@ -41,6 +43,16 @@ def parse_slash_command(raw_input: str) -> Optional[SlashCommand]:
     return SlashCommand(name=name, arg=arg)
 
 
+def parse_repo_subcommand(arg: Optional[str]) -> tuple[str, Optional[str]]:
+    """Parse '/repo' argument into (subcommand, remainder)."""
+    if arg is None or not arg.strip():
+        return "summary", None
+    parts = arg.strip().split(maxsplit=1)
+    subcommand = parts[0].lower()
+    remainder = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    return subcommand, remainder
+
+
 class ChatSession:
     """Coordinates interactive chat turns, history, and verified model switching."""
 
@@ -50,6 +62,8 @@ class ChatSession:
         *,
         active_model: str,
         conversation: Optional[Conversation] = None,
+        repo_service: Optional[RepositoryContextService] = None,
+        repo_context_enabled: bool = False,
     ) -> None:
         cleaned_model = active_model.strip()
         if not cleaned_model:
@@ -58,7 +72,19 @@ class ChatSession:
         self.provider = provider
         self.active_model = cleaned_model
         self.conversation = conversation if conversation is not None else Conversation()
+        self.repo_service = repo_service
+        self.repo_context_enabled = bool(repo_context_enabled and repo_service is not None)
         self._cached_models: Optional[list[ModelInfo]] = None
+
+    def enable_repo_context(self) -> None:
+        """Enable repository-aware context for subsequent chat turns."""
+        if self.repo_service is None:
+            raise RepositoryError("No repository is attached to this chat session.")
+        self.repo_context_enabled = True
+
+    def disable_repo_context(self) -> None:
+        """Disable repository-aware context for subsequent chat turns."""
+        self.repo_context_enabled = False
 
     def get_available_models(self, *, refresh: bool = False) -> list[ModelInfo]:
         """Return available models, caching results for the current session."""
@@ -101,10 +127,13 @@ class ChatSession:
         if cleaned_input.startswith("/"):
             raise ValueError("Slash commands cannot be sent as chat prompts.")
 
-        request_messages = [
-            *self.conversation.to_messages(),
-            ChatMessage(role="user", content=cleaned_input),
-        ]
+        request_messages = list(self.conversation.to_messages())
+        if self.repo_context_enabled and self.repo_service is not None:
+            repo_context = self.repo_service.gather_context(cleaned_input)
+            request_messages.append(
+                ChatMessage(role="user", content=repo_context.format_for_prompt())
+            )
+        request_messages.append(ChatMessage(role="user", content=cleaned_input))
 
         if stream:
             chunks: list[str] = []

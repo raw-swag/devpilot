@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -11,11 +12,23 @@ from rich.table import Table
 from rich.text import Text
 
 from devpilot import __display_name__, __version__
+from devpilot.agents.review import ReviewPackage
 from devpilot.providers.base import ChatMessage, ModelInfo
 from devpilot.repository.discovery import DiscoveryResult
 from devpilot.repository.git_ops import GitStatusSummary
 from devpilot.repository.safety import RepositoryRoot
 from devpilot.repository.search import SearchResponse
+from devpilot.tools.registry import CheckRegistry
+from devpilot.tools.runner import CheckResult
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07]*\x07")
+_UNSAFE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI escape sequences and unsafe control characters from untrusted text."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    return _UNSAFE_CTRL_RE.sub("", cleaned)
 
 
 def render_welcome_banner(
@@ -39,7 +52,7 @@ def render_welcome_banner(
         body.append("Repository: ", style="bold")
         body.append(f"{repo_root} (context: {repo_state})\n", style="dim")
     body.append("Commands: ", style="bold")
-    body.append("/help, /model, /repo, /history, /clear, /exit", style="green")
+    body.append("/help, /model, /repo, /review, /check, /history, /clear, /exit", style="green")
 
     console.print(
         Panel(
@@ -66,6 +79,9 @@ def render_help(console: Console) -> None:
     table.add_row("/repo files", "Show bounded summary of eligible project files")
     table.add_row("/repo search QUERY", "Search eligible files for text or symbols")
     table.add_row("/repo on | off", "Enable or disable repository context for chat turns")
+    table.add_row("/review", "Advisory read-only AI code review of uncommitted Git changes")
+    table.add_row("/check", "List allowlisted quality checks supported by this repository")
+    table.add_row("/check CHECK_ID", "Explicitly run a single allowlisted quality check")
     table.add_row("/history", "Display the current session conversation history")
     table.add_row("/exit", "Exit the chat session (also supports Ctrl+C or EOF)")
 
@@ -264,3 +280,90 @@ def render_search_results(console: Console, response: SearchResponse) -> None:
         f"Showing {len(response.matches)} of {response.total_matches_found} match(es) "
         f"across {response.searched_files} file(s){trunc_note}."
     )
+
+
+def render_review_scope(console: Console, package: ReviewPackage) -> None:
+    """Render bounded read-only review scope before displaying model findings."""
+    git = package.git_summary
+    body = Text()
+    body.append("Repository: ", style="bold")
+    body.append(f"{package.repo_root}\n", style="cyan")
+    body.append("Branch: ", style="bold")
+    body.append(f"{git.branch or 'unknown'} | Model: {package.model}\n")
+    body.append("Tracked changed files: ", style="bold")
+    body.append(f"{len(git.changed_files)}")
+    if git.excluded_diff_files:
+        body.append(f" ({len(git.excluded_diff_files)} excluded by security/binary filter)")
+    body.append("\n")
+    if package.safe_untracked_files or package.sensitive_untracked_count:
+        body.append("Untracked files (not read/reviewed): ", style="bold")
+        total_untracked = len(package.safe_untracked_files) + package.sensitive_untracked_count
+        body.append(f"{total_untracked}\n")
+    if package.truncated:
+        body.append("Note: Diff or context was truncated to fit safety budget.\n", style="yellow")
+    body.append("Mode: ", style="bold")
+    body.append("Advisory read-only review (no files modified)", style="dim")
+
+    console.print(Panel(body, title="[bold]Code Review Scope[/bold]", expand=False))
+
+
+def render_check_list(console: Console, registry: CheckRegistry) -> None:
+    """Render allowlisted quality checks available for the repository."""
+    checks = registry.list_checks()
+    if not checks:
+        render_info(
+            console,
+            "No allowlisted quality checks are enabled for this repository.",
+        )
+        return
+
+    table = Table(title="Allowlisted Quality Checks")
+    table.add_column("Check ID", style="cyan", no_wrap=True)
+    table.add_column("Description")
+    table.add_column("Command", style="green")
+    table.add_column("Source", style="dim")
+
+    for check in checks:
+        table.add_row(
+            check.check_id,
+            check.description,
+            check.command_display,
+            check.source,
+        )
+
+    console.print(table)
+    console.print("Usage: [cyan]/check CHECK_ID[/cyan]")
+
+
+def render_check_result(console: Console, result: CheckResult) -> None:
+    """Render bounded, sanitized quality-check execution output."""
+    status_label = "PASSED" if result.succeeded else ("TIMED OUT" if result.timed_out else "FAILED")
+    status_style = "bold green" if result.succeeded else "bold red"
+
+    body = Text()
+    body.append("Check: ", style="bold")
+    body.append(f"{result.check_id} ({status_label})\n", style=status_style)
+    body.append("Command: ", style="bold")
+    body.append(f"{result.command_display}\n", style="cyan")
+    body.append("Exit code: ", style="bold")
+    body.append(f"{result.exit_code if result.exit_code is not None else 'N/A'} | ")
+    body.append(f"Duration: {result.duration_seconds:.2f}s\n")
+
+    if result.error:
+        body.append("Error: ", style="bold red")
+        body.append(f"{sanitize_terminal_text(result.error)}\n")
+
+    if result.stdout:
+        body.append("\nstdout:\n", style="bold")
+        body.append(sanitize_terminal_text(result.stdout))
+        body.append("\n")
+
+    if result.stderr:
+        body.append("\nstderr:\n", style="bold")
+        body.append(sanitize_terminal_text(result.stderr))
+        body.append("\n")
+
+    if result.truncated:
+        body.append("\nNote: Output was truncated to safety bounds.", style="yellow")
+
+    console.print(Panel(body, title="[bold]Quality Check Result[/bold]", expand=False))

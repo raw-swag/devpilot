@@ -275,6 +275,49 @@ class TestAMDTokenLabProvider(unittest.TestCase):
             list(provider.stream_chat_completion([{"role": "user", "content": "hi"}]))
         stream_mock.close.assert_called_once_with()
 
+    def test_per_request_timeout_override_and_error_reporting(self) -> None:
+        settings = Settings(amd_token="secret-test-token", amd_model="Qwen4-35B-A3B")
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            model="Qwen4-35B-A3B",
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="Reviewed."),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+        )
+
+        provider = AMDTokenLabProvider(settings=settings, client=mock_client)
+        # Default provider timeout remains 30.0s for normal chat.
+        self.assertEqual(provider.timeout, 30.0)
+
+        provider.chat_completion([{"role": "user", "content": "review"}], timeout=90.0)
+        passed_timeout = mock_client.chat.completions.create.call_args.kwargs["timeout"]
+        self.assertIsInstance(passed_timeout, httpx2.Timeout)
+        self.assertEqual(passed_timeout.read, 90.0)
+        self.assertEqual(passed_timeout.connect, 10.0)
+
+        stream_mock = MagicMock()
+        stream_mock.__iter__.return_value = iter(
+            [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="ok"))])]
+        )
+        mock_client.chat.completions.create.return_value = stream_mock
+        list(provider.stream_chat_completion([{"role": "user", "content": "review"}], timeout=90.0))
+        stream_timeout = mock_client.chat.completions.create.call_args.kwargs["timeout"]
+        self.assertIsInstance(stream_timeout, httpx2.Timeout)
+        self.assertEqual(stream_timeout.read, 90.0)
+
+        mock_client.chat.completions.create.side_effect = APITimeoutError(request=_dummy_request())
+        with self.assertRaises(ProviderTimeoutError) as ctx:
+            provider.chat_completion([{"role": "user", "content": "review"}], timeout=90.0)
+        self.assertIn("90.0s", str(ctx.exception))
+
+        for bad_timeout in (0.0, -5.0, float("nan"), float("inf"), 500.0):
+            with self.assertRaises(ValueError):
+                provider.chat_completion([{"role": "user", "content": "hi"}], timeout=bad_timeout)
+
 
 if __name__ == "__main__":
     unittest.main()

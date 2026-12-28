@@ -42,8 +42,14 @@ DevPilotAMD/
 │   │   ├── __init__.py
 │   │   ├── base.py       # Shared provider abstractions, models, and exceptions
 │   │   └── amd.py        # AMD Token Lab OpenAI-compatible provider client
-│   ├── agents/           # Specialized coding and review agents
-│   ├── tools/            # Developer tools and command/file helpers
+│   ├── agents/
+│   │   ├── __init__.py
+│   │   └── review.py     # Advisory read-only AI code review workflow
+│   ├── tools/
+│   │   ├── __init__.py
+│   │   ├── policy.py     # Read-only check execution policy and validation
+│   │   ├── registry.py   # Allowlist discovery for project-supported checks
+│   │   └── runner.py     # Bounded, shell-free subprocess check runner
 │   ├── repository/
 │   │   ├── __init__.py
 │   │   ├── safety.py     # Root validation, path confinement, secret/binary filters
@@ -94,6 +100,7 @@ Environment variables:
 | `AMD_TOKEN` | AMD Token Lab API key (required for AI features) | None |
 | `AMD_BASE_URL` | AMD Token Lab OpenAI-compatible API base URL | `https://api.tokenlab.amd.com/v1` |
 | `AMD_MODEL` | Target model ID (verify via Token Lab `/models` API before use) | `Qwen4-35B-A3B` |
+| `AMD_REVIEW_TIMEOUT` | Per-request timeout in seconds for `/review` (`> 0` and `<= 300`; normal chat stays `30s`) | `90` |
 
 Never commit `.env` or hardcode API keys in source files.
 
@@ -146,6 +153,9 @@ Streaming responses are enabled by default using AMD Token Lab's OpenAI-compatib
 | `/repo search QUERY` | Search eligible files for literal text and common declarations |
 | `/repo on` | Enable bounded local repository context for subsequent questions |
 | `/repo off` | Disable repository context for subsequent questions |
+| `/review` | Run an advisory, read-only AI code review of uncommitted Git changes |
+| `/check` | List allowlisted local quality checks enabled for this repository |
+| `/check CHECK_ID` | Explicitly run an allowlisted quality check (for example, `/check tests`) |
 | `/exit` | Exit the chat session (also supports `Ctrl+C` and `EOF`) |
 
 ### Safe Repository Understanding (Read-Only)
@@ -175,6 +185,24 @@ You> /repo on
 You> Where is configuration loaded and how are secrets redacted?
 You> /repo off
 You> /exit
+```
+
+### Automated Code Review (`/review`) & Quality Checks (`/check`)
+
+- **Read-only AI code review (`/review`):** Inspects staged and unstaged tracked Git diffs under the approved repository root, builds a bounded review prompt (up to `8,000` diff chars / `10,000` total context chars) framed as untrusted data, and sends it using a dedicated bounded per-request timeout (`AMD_REVIEW_TIMEOUT`, default `90s`, max `300s`, connect `10s`) while keeping ordinary chat requests at `30s`.
+  - **What it inspects:** Tracked staged and unstaged diffs (excluding sensitive and binary files) plus brief supporting excerpts only when the diff itself is small (`< 3,000` chars).
+  - **What it does not inspect:** Sensitive files (`.env`, keys, credentials), binary files, or untracked file contents (untracked file paths are listed separately).
+  - **Advisory & incomplete-review guarantee:** Reviews may miss issues or produce false positives. DevPilot AMD never automatically applies patches, edits files, stages/commits changes, or runs `/check` as a side effect of `/review`. If `/review` times out or is interrupted mid-stream, the review is incomplete and must not be treated as a completed audit.
+- **Allowlisted quality-check runner (`/check`):** Never executes arbitrary or model-generated shell commands (`shell=False`, fixed executable and argument arrays, `cwd` locked to the repository root, `60.0s` timeout, `12,000`-character output limit, no network/install/auto-fix commands).
+  - **Enabled checks:** Discovered conservatively from the actual repository and Python environment:
+    - `tests`: Enabled when `tests/test_*.py` exists (`python -m unittest discover -s tests -v`).
+    - `pytest`: Enabled only if both configured (`pyproject.toml` `[tool.pytest...]` or `pytest.ini`) **and** `pytest` is installed in the active environment.
+  - If no supported check is detected, `/check` reports that no allowlisted checks are enabled.
+
+```text
+You> /review
+You> /check
+You> /check tests
 ```
 
 #### Conversation History & Limitations
@@ -233,5 +261,6 @@ pytest
 - [x] Model discovery CLI command (`models`)
 - [x] Interactive AI coding chat (`chat` command with history, streaming, and slash commands)
 - [x] Safe read-only repository understanding (`/repo` inspection, search, Git status, and opt-in context)
+- [x] Read-only AI code review (`/review`) and allowlisted quality-check runner (`/check`)
 - [x] Offline unit and CLI test suite
-- [ ] File editing, RAG/embeddings, and autonomous developer agents
+- [ ] File editing, RAG/embeddings, and multi-step autonomous workflows

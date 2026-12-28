@@ -81,6 +81,7 @@ class BaseProvider(ABC):
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> ChatResponse:
         """Send a chat completion request and return a normalized response."""
 
@@ -91,6 +92,7 @@ class BaseProvider(ABC):
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> Iterator[str]:
         """Yield assistant text chunks from a streaming chat completion request."""
         response = self.chat_completion(
@@ -98,6 +100,7 @@ class BaseProvider(ABC):
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            timeout=timeout,
         )
         if response.content:
             yield response.content

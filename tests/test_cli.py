@@ -5,14 +5,21 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from typer.testing import CliRunner
 
 from devpilot import __display_name__, __version__
 from devpilot.config import Settings
 from devpilot.main import app
-from devpilot.providers import ModelInfo, ProviderAuthError, ProviderConnectionError
+from devpilot.providers import (
+    ModelInfo,
+    ProviderAuthError,
+    ProviderConnectionError,
+    ProviderTimeoutError,
+)
+from devpilot.repository import GitStatusSummary
+from devpilot.tools import CheckResult, discover_supported_checks
 
 
 class TestCLI(unittest.TestCase):
@@ -251,6 +258,150 @@ class TestCLI(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 1)
         self.assertIn("does not exist", result.output)
+
+    def test_chat_review_renders_sanitized_output_without_running_checks(self) -> None:
+        secret = "cli-secret-token-123"
+        mock_settings = Settings(amd_token=secret, amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        # Include Rich markup and ANSI escape sequence in model output to verify sanitization.
+        mock_provider.stream_chat_completion.return_value = iter(
+            ["## Review Scope\n", "\x1b[31m[bold red]Finding[/bold red]\x1b[0m: Sample issue."]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_git = GitStatusSummary(
+                available=True,
+                is_git_repo=True,
+                branch="main",
+                changed_files=["M app.py"],
+                diff_excerpt="Unstaged diff:\n+ x = 2",
+            )
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch("devpilot.agents.review.inspect_git_status", return_value=fake_git),
+                patch("devpilot.main.run_allowlisted_check") as mock_runner,
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input="/review\n/exit\n",
+                )
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("Code Review Scope", result.output)
+        self.assertIn("[bold red]Finding[/bold red]", result.output)
+        self.assertNotIn("\x1b[31m", result.output)
+        self.assertNotIn(secret, result.output)
+        mock_runner.assert_not_called()
+        mock_provider.stream_chat_completion.assert_called_once()
+
+    def test_chat_check_lists_runs_and_rejects_unknown_checks(self) -> None:
+        mock_settings = Settings(amd_token="cli-secret-token-123", amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "test_demo.py").write_text("import unittest\n", encoding="utf-8")
+
+            fake_result = CheckResult(
+                check_id="tests",
+                command_display="python.exe -m unittest discover -s tests -v",
+                exit_code=0,
+                stdout="Ran 1 test in 0.001s\nOK",
+                stderr="",
+                timed_out=False,
+                truncated=False,
+                duration_seconds=0.05,
+            )
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch("devpilot.main.run_allowlisted_check", return_value=fake_result) as mock_run,
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input="/check\n/check tests\n/check arbitrary_cmd\n/exit\n",
+                )
+
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("Allowlisted Quality Checks", result.output)
+            self.assertIn("PASSED", result.output)
+            self.assertIn("Ran 1 test", result.output)
+            mock_run.assert_any_call(root.resolve(), ANY, "tests")
+            # /check commands must never be forwarded to the LLM.
+            mock_provider.stream_chat_completion.assert_not_called()
+            mock_provider.chat_completion.assert_not_called()
+
+    def test_chat_check_reports_when_no_checks_enabled(self) -> None:
+        mock_settings = Settings(amd_token="cli-secret-token-123", amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            registry = discover_supported_checks(root)
+            self.assertTrue(registry.is_empty)
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input="/check\n/exit\n",
+                )
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("No allowlisted quality checks are enabled", result.output)
+
+    def test_chat_review_reports_timeout_and_partial_stream_failure_as_incomplete(self) -> None:
+        mock_settings = Settings(
+            amd_token="cli-secret-token-123",
+            amd_model="Qwen4-35B-A3B",
+            amd_review_timeout=90.0,
+        )
+        mock_provider = MagicMock()
+
+        def failing_stream(*_args, **_kwargs):
+            yield "## Summary\nPartial "
+            raise ProviderTimeoutError("Request timed out after 90.0s during streaming chat completion.")
+
+        mock_provider.stream_chat_completion.side_effect = failing_stream
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_git = GitStatusSummary(
+                available=True,
+                is_git_repo=True,
+                branch="main",
+                changed_files=["M app.py"],
+                diff_excerpt="Unstaged diff:\n+ x = 2",
+            )
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch("devpilot.agents.review.inspect_git_status", return_value=fake_git),
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input="/review\n/exit\n",
+                )
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("Partial", result.output)
+        self.assertIn("incomplete", result.output.lower())
+        self.assertIn("Request timed out after 90.0s", result.output)
+        self.assertEqual(
+            mock_provider.stream_chat_completion.call_args.kwargs["timeout"],
+            90.0,
+        )
 
 
 if __name__ == "__main__":

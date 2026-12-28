@@ -28,6 +28,7 @@ class GitStatusSummary:
     branch: Optional[str] = None
     changed_files: list[str] = field(default_factory=list)
     untracked_files: list[str] = field(default_factory=list)
+    excluded_diff_files: list[str] = field(default_factory=list)
     diff_stat: str = ""
     diff_excerpt: str = ""
     truncated: bool = False
@@ -74,11 +75,12 @@ def _run_readonly_git(
 
 def _parse_porcelain_status(
     output: str,
-) -> tuple[list[str], list[str], list[str]]:
-    """Split git status --porcelain output into changed, untracked, and safe diff paths."""
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Split git status --porcelain output into changed, untracked, safe diff, and excluded paths."""
     changed: list[str] = []
     untracked: list[str] = []
     safe_diff_paths: list[str] = []
+    excluded_diff_paths: list[str] = []
 
     for raw_line in output.splitlines():
         if len(raw_line) < 4:
@@ -94,10 +96,12 @@ def _parse_porcelain_status(
             continue
 
         changed.append(f"{code.strip() or 'M'} {path_part}")
-        if not is_sensitive_path(path_part) and not has_binary_extension(path_part):
+        if is_sensitive_path(path_part) or has_binary_extension(path_part):
+            excluded_diff_paths.append(path_part)
+        else:
             safe_diff_paths.append(path_part)
 
-    return changed, untracked, safe_diff_paths
+    return changed, untracked, safe_diff_paths, excluded_diff_paths
 
 
 def inspect_git_status(
@@ -158,7 +162,7 @@ def inspect_git_status(
             error="Unable to read Git working-tree status.",
         )
 
-    changed_files, untracked_files, safe_diff_paths = _parse_porcelain_status(
+    changed_files, untracked_files, safe_diff_paths, excluded_diff_files = _parse_porcelain_status(
         status_proc.stdout
     )
 
@@ -179,14 +183,19 @@ def inspect_git_status(
     if include_diff and safe_diff_paths:
         diff_chunks: list[str] = []
         target_paths = safe_diff_paths[:20]
-        for base_args in (["diff", "--no-color"], ["diff", "--cached", "--no-color"]):
+        if len(safe_diff_paths) > 20:
+            diff_truncated = True
+        for label, base_args in (
+            ("Unstaged diff:", ["diff", "--no-color"]),
+            ("Staged diff:", ["diff", "--cached", "--no-color"]),
+        ):
             diff_proc, _ = _run_readonly_git(
                 resolved_root,
                 [*base_args, "--", *target_paths],
                 timeout=timeout,
             )
             if diff_proc and diff_proc.returncode == 0 and diff_proc.stdout.strip():
-                diff_chunks.append(diff_proc.stdout.strip())
+                diff_chunks.append(f"{label}\n{diff_proc.stdout.strip()}")
         diff_excerpt, excerpt_truncated = _sanitize_git_text(
             "\n\n".join(diff_chunks),
             limits.max_git_output_chars,
@@ -199,6 +208,7 @@ def inspect_git_status(
         branch=branch,
         changed_files=changed_files,
         untracked_files=untracked_files,
+        excluded_diff_files=excluded_diff_files,
         diff_stat=diff_stat,
         diff_excerpt=diff_excerpt,
         truncated=diff_truncated,

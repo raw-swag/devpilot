@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from devpilot.utils.terminal import (
+    render_check_list,
+    render_check_result,
     render_error,
     render_git_status,
     render_help,
@@ -11,11 +13,15 @@ from devpilot.utils.terminal import (
     render_models_table,
     render_repo_files,
     render_repo_summary,
+    render_review_scope,
     render_search_results,
     render_welcome_banner,
+    sanitize_terminal_text,
 )
 
 __all__ = [
+    "render_check_list",
+    "render_check_result",
     "render_error",
     "render_git_status",
     "render_help",
@@ -24,6 +30,8 @@ __all__ = [
     "render_models_table",
     "render_repo_files",
     "render_repo_summary",
+    "render_review_scope",
     "render_search_results",
     "render_welcome_banner",
+    "sanitize_terminal_text",
 ]

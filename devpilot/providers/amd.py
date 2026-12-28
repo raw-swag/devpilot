@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Iterator, Mapping, NoReturn, Optional, Sequence
 
+import httpx2
 from openai import (
     APIConnectionError,
     APIStatusError,
@@ -30,7 +32,22 @@ from devpilot.providers.base import (
 )
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
+MAX_REQUEST_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_RETRIES = 2
+
+
+def _build_httpx_timeout(timeout_seconds: float) -> httpx2.Timeout:
+    """Validate and construct a coherent connect/read/write/pool httpx2.Timeout."""
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ValueError("timeout must be a numeric value in seconds.")
+    numeric = float(timeout_seconds)
+    if not math.isfinite(numeric) or numeric <= 0 or numeric > MAX_REQUEST_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"timeout must be > 0 and <= {MAX_REQUEST_TIMEOUT_SECONDS:.0f} seconds."
+        )
+    connect_timeout = min(DEFAULT_CONNECT_TIMEOUT_SECONDS, numeric)
+    return httpx2.Timeout(numeric, connect=connect_timeout)
 
 
 class AMDTokenLabProvider(BaseProvider):
@@ -44,8 +61,7 @@ class AMDTokenLabProvider(BaseProvider):
         max_retries: int = DEFAULT_MAX_RETRIES,
         client: Optional[OpenAI] = None,
     ) -> None:
-        if timeout <= 0:
-            raise ValueError("timeout must be greater than 0 seconds.")
+        _build_httpx_timeout(timeout)
         if max_retries < 0:
             raise ValueError("max_retries cannot be negative.")
 
@@ -85,12 +101,19 @@ class AMDTokenLabProvider(BaseProvider):
             return text.replace(self._token, "***")
         return text
 
-    def _raise_mapped_error(self, exc: Exception, operation: str) -> NoReturn:
+    def _raise_mapped_error(
+        self,
+        exc: Exception,
+        operation: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> NoReturn:
         """Translate OpenAI SDK exceptions into sanitized ProviderError subclasses."""
         if isinstance(exc, ProviderError):
             raise exc
 
         detail = self._redact_secret(str(exc))
+        effective_timeout = timeout_seconds if timeout_seconds is not None else self.timeout
 
         if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
             raise ProviderAuthError(
@@ -100,7 +123,7 @@ class AMDTokenLabProvider(BaseProvider):
 
         if isinstance(exc, APITimeoutError):
             raise ProviderTimeoutError(
-                f"Request timed out after {self.timeout:.1f}s during {operation}."
+                f"Request timed out after {effective_timeout:.1f}s during {operation}."
             ) from exc
 
         if isinstance(exc, APIConnectionError):
@@ -181,8 +204,9 @@ class AMDTokenLabProvider(BaseProvider):
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
         stream: bool = False,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, float, dict[str, Any]]:
         """Validate inputs and construct OpenAI chat completion request parameters."""
         payload_messages = self._normalize_messages(messages)
         target_model = (model or self.settings.amd_model).strip()
@@ -200,7 +224,13 @@ class AMDTokenLabProvider(BaseProvider):
         if stream:
             request_kwargs["stream"] = True
 
-        return target_model, request_kwargs
+        effective_timeout = self.timeout
+        if timeout is not None:
+            httpx_timeout = _build_httpx_timeout(timeout)
+            request_kwargs["timeout"] = httpx_timeout
+            effective_timeout = float(timeout)
+
+        return target_model, effective_timeout, request_kwargs
 
     def chat_completion(
         self,
@@ -209,20 +239,26 @@ class AMDTokenLabProvider(BaseProvider):
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> ChatResponse:
         """Send a non-streaming chat completion request to AMD Token Lab."""
-        target_model, request_kwargs = self._build_chat_kwargs(
+        target_model, effective_timeout, request_kwargs = self._build_chat_kwargs(
             messages,
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            timeout=timeout,
             stream=False,
         )
 
         try:
             response = self._client.chat.completions.create(**request_kwargs)
         except Exception as exc:
-            self._raise_mapped_error(exc, "chat completion")
+            self._raise_mapped_error(
+                exc,
+                "chat completion",
+                timeout_seconds=effective_timeout,
+            )
 
         choices = getattr(response, "choices", None) or []
         if not choices:
@@ -257,20 +293,26 @@ class AMDTokenLabProvider(BaseProvider):
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> Iterator[str]:
         """Stream assistant text chunks from AMD Token Lab."""
-        _, request_kwargs = self._build_chat_kwargs(
+        _, effective_timeout, request_kwargs = self._build_chat_kwargs(
             messages,
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            timeout=timeout,
             stream=True,
         )
 
         try:
             stream = self._client.chat.completions.create(**request_kwargs)
         except Exception as exc:
-            self._raise_mapped_error(exc, "streaming chat completion")
+            self._raise_mapped_error(
+                exc,
+                "streaming chat completion",
+                timeout_seconds=effective_timeout,
+            )
 
         yielded_any = False
         try:
@@ -284,7 +326,11 @@ class AMDTokenLabProvider(BaseProvider):
                     yielded_any = True
                     yield str(text)
         except Exception as exc:
-            self._raise_mapped_error(exc, "streaming chat completion")
+            self._raise_mapped_error(
+                exc,
+                "streaming chat completion",
+                timeout_seconds=effective_timeout,
+            )
         finally:
             close_fn = getattr(stream, "close", None)
             if callable(close_fn):

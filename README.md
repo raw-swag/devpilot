@@ -34,7 +34,10 @@ DevPilotAMD/
 │   ├── __init__.py       # Package metadata and version
 │   ├── main.py           # Typer CLI entry point
 │   ├── config.py         # Environment-based configuration
-│   ├── core/             # Core orchestration and runtime services
+│   ├── core/
+│   │   ├── __init__.py
+│   │   ├── conversation.py  # In-memory session history and bounding
+│   │   └── chat.py          # Chat orchestration, slash commands, model switching
 │   ├── providers/
 │   │   ├── __init__.py
 │   │   ├── base.py       # Shared provider abstractions, models, and exceptions
@@ -42,7 +45,9 @@ DevPilotAMD/
 │   ├── agents/           # Specialized coding and review agents
 │   ├── tools/            # Developer tools and command/file helpers
 │   ├── repository/       # Repository indexing, git analysis, and RAG
-│   └── utils/            # Shared utilities
+│   └── utils/
+│       ├── __init__.py
+│       └── terminal.py   # Reusable Rich terminal rendering helpers
 ├── tests/                # Unit and CLI tests
 ├── docs/                 # Architecture and developer documentation
 ├── .env.example          # Environment variable template
@@ -103,6 +108,51 @@ Run the CLI directly via Python module execution (or `devpilot` once installed a
 python -m devpilot.main --help
 python -m devpilot.main version
 python -m devpilot.main models
+python -m devpilot.main chat
+```
+
+### Interactive Chat
+
+Start an interactive session with the configured model (default: `Qwen4-35B-A3B`):
+
+```powershell
+.\.venv\Scripts\python.exe -m devpilot.main chat
+```
+
+Streaming responses are enabled by default using AMD Token Lab's OpenAI-compatible SSE stream (`stream=True`). To disable streaming and display a Rich spinner while waiting, pass `--no-stream`:
+
+```powershell
+.\.venv\Scripts\python.exe -m devpilot.main chat --no-stream
+```
+
+#### Slash Commands
+
+| Command | Behavior |
+| --- | --- |
+| `/help` | Show available chat commands and usage |
+| `/clear` | Clear conversation history while retaining the active model |
+| `/model` | Show the active model and available verified models |
+| `/model MODEL_ID` | Validate and switch to a model returned by AMD Token Lab |
+| `/history` | Print the current session conversation transcript |
+| `/exit` | Exit the chat session (also supports `Ctrl+C` and `EOF`) |
+
+#### Conversation History & Limitations
+
+- Session history is held in memory only for the duration of the CLI session (nothing is written to disk).
+- A system instruction is preserved at the start of every request while user and assistant turns are kept in chronological order.
+- To prevent unbounded context growth, visible history is capped at the most recent 20 messages (`DEFAULT_MAX_HISTORY_MESSAGES`), keeping user/assistant turn alignment intact.
+- Model switching validates against models returned by AMD Token Lab's `/v1/models` endpoint (cached once per session).
+- Current limitations: no persistent chat storage, repository indexing, RAG, code execution, file editing, or autonomous agents yet.
+
+#### Example Terminal Session
+
+```text
+You> Explain what a Python dataclass frozen=True option does.
+DevPilot> Setting frozen=True makes instances immutable after initialization...
+You> /model
+You> /history
+You> /clear
+You> /exit
 ```
 
 ### Programmatic Provider Example
@@ -118,10 +168,6 @@ response = provider.chat_completion(
 )
 print(response.content)
 ```
-
-Planned commands (not yet implemented):
-
-- `devpilot chat`
 
 ## Running Tests
 
@@ -142,8 +188,8 @@ pytest
 - [x] Project directory and modular package layout
 - [x] Environment-based configuration (`devpilot.config`) with secret redaction
 - [x] Minimal Typer CLI foundation (`--help`, `version`)
-- [x] AMD Token Lab provider integration (`devpilot.providers`)
+- [x] AMD Token Lab provider integration (`devpilot.providers`, including streaming)
 - [x] Model discovery CLI command (`models`)
-- [x] Unit test suite for configuration, provider, and CLI
-- [ ] Interactive AI coding chat (`chat` command)
+- [x] Interactive AI coding chat (`chat` command with history, streaming, and slash commands)
+- [x] Offline unit and CLI test suite
 - [ ] Repository understanding, git analysis, tools, agents, and RAG

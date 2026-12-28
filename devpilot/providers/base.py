@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Mapping, Optional, Sequence
+from typing import Iterator, Mapping, Optional, Sequence
 
 
 class ProviderError(RuntimeError):
@@ -25,6 +25,10 @@ class ProviderTimeoutError(ProviderError):
 
 class ProviderConnectionError(ProviderError):
     """Raised when connecting to the provider endpoint fails."""
+
+
+class ProviderRateLimitError(ProviderError):
+    """Raised when the provider rate limit is exceeded."""
 
 
 class ProviderAPIError(ProviderError):
@@ -79,3 +83,21 @@ class BaseProvider(ABC):
         max_tokens: Optional[int] = None,
     ) -> ChatResponse:
         """Send a chat completion request and return a normalized response."""
+
+    def stream_chat_completion(
+        self,
+        messages: Sequence[ChatMessage | Mapping[str, str]],
+        *,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> Iterator[str]:
+        """Yield assistant text chunks from a streaming chat completion request."""
+        response = self.chat_completion(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if response.content:
+            yield response.content

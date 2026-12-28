@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Iterator, Mapping, NoReturn, Optional, Sequence
 
 from openai import (
     APIConnectionError,
@@ -12,6 +12,7 @@ from openai import (
     OpenAI,
     OpenAIError,
     PermissionDeniedError,
+    RateLimitError,
 )
 
 from devpilot.config import ConfigurationError, Settings, load_settings
@@ -24,6 +25,7 @@ from devpilot.providers.base import (
     ProviderAuthError,
     ProviderConnectionError,
     ProviderError,
+    ProviderRateLimitError,
     ProviderTimeoutError,
 )
 
@@ -106,6 +108,12 @@ class AMDTokenLabProvider(BaseProvider):
                 f"Failed to connect to AMD Token Lab at {self.settings.amd_base_url} during {operation}."
             ) from exc
 
+        if isinstance(exc, RateLimitError):
+            raise ProviderRateLimitError(
+                f"AMD Token Lab rate limit exceeded during {operation}. Please retry shortly.",
+                status_code=getattr(exc, "status_code", 429),
+            ) from exc
+
         if isinstance(exc, APIStatusError):
             raise ProviderAPIError(
                 f"AMD Token Lab API error ({exc.status_code}) during {operation}: {detail}",
@@ -166,15 +174,16 @@ class AMDTokenLabProvider(BaseProvider):
             )
         return sorted(models, key=lambda model: model.id.lower())
 
-    def chat_completion(
+    def _build_chat_kwargs(
         self,
         messages: Sequence[ChatMessage | Mapping[str, str]],
         *,
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
-    ) -> ChatResponse:
-        """Send a non-streaming chat completion request to AMD Token Lab."""
+        stream: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        """Validate inputs and construct OpenAI chat completion request parameters."""
         payload_messages = self._normalize_messages(messages)
         target_model = (model or self.settings.amd_model).strip()
         if not target_model:
@@ -188,6 +197,27 @@ class AMDTokenLabProvider(BaseProvider):
             request_kwargs["temperature"] = temperature
         if max_tokens is not None:
             request_kwargs["max_tokens"] = max_tokens
+        if stream:
+            request_kwargs["stream"] = True
+
+        return target_model, request_kwargs
+
+    def chat_completion(
+        self,
+        messages: Sequence[ChatMessage | Mapping[str, str]],
+        *,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> ChatResponse:
+        """Send a non-streaming chat completion request to AMD Token Lab."""
+        target_model, request_kwargs = self._build_chat_kwargs(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=False,
+        )
 
         try:
             response = self._client.chat.completions.create(**request_kwargs)
@@ -201,7 +231,7 @@ class AMDTokenLabProvider(BaseProvider):
         first_choice = choices[0]
         message_obj = getattr(first_choice, "message", None)
         content = getattr(message_obj, "content", None)
-        if content is None:
+        if content is None or not str(content).strip():
             raise ProviderAPIError("AMD Token Lab returned an empty message content.")
 
         usage_obj = getattr(response, "usage", None)
@@ -219,3 +249,46 @@ class AMDTokenLabProvider(BaseProvider):
             finish_reason=getattr(first_choice, "finish_reason", None),
             usage=usage or None,
         )
+
+    def stream_chat_completion(
+        self,
+        messages: Sequence[ChatMessage | Mapping[str, str]],
+        *,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> Iterator[str]:
+        """Stream assistant text chunks from AMD Token Lab."""
+        _, request_kwargs = self._build_chat_kwargs(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+
+        try:
+            stream = self._client.chat.completions.create(**request_kwargs)
+        except Exception as exc:
+            self._raise_mapped_error(exc, "streaming chat completion")
+
+        yielded_any = False
+        try:
+            for chunk in stream:
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                text = getattr(delta, "content", None)
+                if text:
+                    yielded_any = True
+                    yield str(text)
+        except Exception as exc:
+            self._raise_mapped_error(exc, "streaming chat completion")
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        if not yielded_any:
+            raise ProviderAPIError("AMD Token Lab returned an empty streaming response.")

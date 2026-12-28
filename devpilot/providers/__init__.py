@@ -16,6 +16,7 @@ from devpilot.providers.base import (
     ProviderAuthError,
     ProviderConnectionError,
     ProviderError,
+    ProviderRateLimitError,
     ProviderTimeoutError,
 )
 
@@ -31,5 +32,6 @@ __all__ = [
     "ProviderAuthError",
     "ProviderConnectionError",
     "ProviderError",
+    "ProviderRateLimitError",
     "ProviderTimeoutError",
 ]

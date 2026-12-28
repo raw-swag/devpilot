@@ -1,0 +1,133 @@
+"""Chat session orchestration, slash-command parsing, and model selection."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from devpilot.core.conversation import Conversation
+from devpilot.providers.base import (
+    BaseProvider,
+    ChatMessage,
+    ModelInfo,
+    ProviderAPIError,
+)
+
+
+class ModelValidationError(ValueError):
+    """Raised when a requested model ID is not in the provider's model list."""
+
+
+@dataclass(frozen=True)
+class SlashCommand:
+    """Parsed terminal slash command."""
+
+    name: str
+    arg: Optional[str] = None
+
+
+def parse_slash_command(raw_input: str) -> Optional[SlashCommand]:
+    """Parse a user input line into a SlashCommand if it starts with '/'.
+
+    Returns None for regular chat prompts or blank lines.
+    """
+    stripped = raw_input.strip()
+    if not stripped.startswith("/"):
+        return None
+
+    parts = stripped.split(maxsplit=1)
+    name = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    return SlashCommand(name=name, arg=arg)
+
+
+class ChatSession:
+    """Coordinates interactive chat turns, history, and verified model switching."""
+
+    def __init__(
+        self,
+        provider: BaseProvider,
+        *,
+        active_model: str,
+        conversation: Optional[Conversation] = None,
+    ) -> None:
+        cleaned_model = active_model.strip()
+        if not cleaned_model:
+            raise ValueError("active_model cannot be empty.")
+
+        self.provider = provider
+        self.active_model = cleaned_model
+        self.conversation = conversation if conversation is not None else Conversation()
+        self._cached_models: Optional[list[ModelInfo]] = None
+
+    def get_available_models(self, *, refresh: bool = False) -> list[ModelInfo]:
+        """Return available models, caching results for the current session."""
+        if self._cached_models is None or refresh:
+            self._cached_models = list(self.provider.list_models())
+        return list(self._cached_models)
+
+    def switch_model(self, model_id: str, *, refresh: bool = False) -> ModelInfo:
+        """Validate and switch the active model against AMD Token Lab's model list."""
+        requested = model_id.strip()
+        if not requested:
+            raise ModelValidationError("Model ID cannot be empty. Usage: /model MODEL_ID")
+
+        available = self.get_available_models(refresh=refresh)
+        for model in available:
+            if model.id == requested:
+                self.active_model = model.id
+                return model
+
+        raise ModelValidationError(
+            f"Model '{requested}' is not available from AMD Token Lab. "
+            "Run /model to see verified model IDs."
+        )
+
+    def clear_history(self) -> None:
+        """Clear conversation turns while retaining the active model."""
+        self.conversation.clear()
+
+    def send_message(
+        self,
+        user_input: str,
+        *,
+        stream: bool = True,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        """Send a user prompt and commit both turns once a non-empty reply completes."""
+        cleaned_input = user_input.strip()
+        if not cleaned_input:
+            raise ValueError("Prompt cannot be empty.")
+        if cleaned_input.startswith("/"):
+            raise ValueError("Slash commands cannot be sent as chat prompts.")
+
+        request_messages = [
+            *self.conversation.to_messages(),
+            ChatMessage(role="user", content=cleaned_input),
+        ]
+
+        if stream:
+            chunks: list[str] = []
+            for chunk in self.provider.stream_chat_completion(
+                request_messages,
+                model=self.active_model,
+            ):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                if on_chunk is not None:
+                    on_chunk(chunk)
+            reply = "".join(chunks)
+        else:
+            response = self.provider.chat_completion(
+                request_messages,
+                model=self.active_model,
+            )
+            reply = response.content
+
+        if not reply or not reply.strip():
+            raise ProviderAPIError("Provider returned an empty response.")
+
+        self.conversation.add_user_message(cleaned_input)
+        self.conversation.add_assistant_message(reply)
+        return reply

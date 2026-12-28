@@ -19,12 +19,13 @@ class TestCLI(unittest.TestCase):
     def setUp(self) -> None:
         self.runner = CliRunner()
 
-    def test_help_shows_version_and_models_commands(self) -> None:
+    def test_help_shows_version_models_and_chat_commands(self) -> None:
         result = self.runner.invoke(app, ["--help"])
         self.assertEqual(result.exit_code, 0)
         self.assertIn("DevPilot AMD", result.output)
         self.assertIn("version", result.output)
         self.assertIn("models", result.output)
+        self.assertIn("chat", result.output)
 
     def test_version_command(self) -> None:
         result = self.runner.invoke(app, ["version"])
@@ -83,6 +84,100 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("Failed to connect", result.output)
         self.assertNotIn("cli-secret-token-123", result.output)
+
+    def test_chat_command_handles_missing_credentials_gracefully(self) -> None:
+        mock_settings = Settings(amd_token=None)
+
+        with (
+            patch("devpilot.main.load_settings", return_value=mock_settings),
+            patch(
+                "devpilot.main.AMDTokenLabProvider",
+                side_effect=ProviderAuthError("AMD_TOKEN is missing."),
+            ),
+        ):
+            result = self.runner.invoke(app, ["chat"])
+
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("AMD_TOKEN is missing", result.output)
+
+    def test_chat_interactive_session_commands_streaming_and_exit(self) -> None:
+        secret = "cli-secret-token-123"
+        mock_settings = Settings(amd_token=secret, amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.list_models.return_value = [
+            ModelInfo(id="Qwen4-35B-A3B", owned_by="amd"),
+            ModelInfo(id="Alt-Model", owned_by="amd"),
+        ]
+        mock_provider.stream_chat_completion.return_value = iter(["Hello ", "Developer!"])
+
+        scripted_input = "\n".join(
+            [
+                "/help",
+                "/model",
+                "/model Invalid-Model",
+                "/model Alt-Model",
+                "Hello DevPilot",
+                "/history",
+                "/clear",
+                "/history",
+                "/unknown",
+                "/exit",
+            ]
+        ) + "\n"
+
+        with (
+            patch("devpilot.main.load_settings", return_value=mock_settings),
+            patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+        ):
+            result = self.runner.invoke(app, ["chat"], input=scripted_input)
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("Qwen4-35B-A3B", result.output)
+        self.assertIn("Chat Commands", result.output)
+        self.assertIn("not available", result.output)
+        self.assertIn("Switched active model to Alt-Model", result.output)
+        self.assertIn("Hello Developer!", result.output)
+        self.assertIn("Conversation cleared. Active model remains Alt-Model", result.output)
+        self.assertIn("No messages in the current session yet", result.output)
+        self.assertIn("Unknown command '/unknown'", result.output)
+        self.assertIn("Goodbye!", result.output)
+        self.assertNotIn(secret, result.output)
+
+        # Only the genuine prompt should be sent to the model (not slash commands).
+        mock_provider.stream_chat_completion.assert_called_once()
+        call_kwargs = mock_provider.stream_chat_completion.call_args.kwargs
+        self.assertEqual(call_kwargs["model"], "Alt-Model")
+
+    def test_chat_recovers_from_api_error_and_exits_on_eof(self) -> None:
+        mock_settings = Settings(amd_token="cli-secret-token-123", amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.side_effect = ProviderConnectionError(
+            "Network down"
+        )
+
+        with (
+            patch("devpilot.main.load_settings", return_value=mock_settings),
+            patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+        ):
+            result = self.runner.invoke(app, ["chat", "--no-stream"], input="Ping\n")
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("Network down", result.output)
+        self.assertIn("Goodbye!", result.output)
+
+    def test_chat_handles_keyboard_interrupt_gracefully(self) -> None:
+        mock_settings = Settings(amd_token="cli-secret-token-123", amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+
+        with (
+            patch("devpilot.main.load_settings", return_value=mock_settings),
+            patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+            patch("devpilot.main.console.input", side_effect=KeyboardInterrupt),
+        ):
+            result = self.runner.invoke(app, ["chat"])
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("Goodbye!", result.output)
 
 
 if __name__ == "__main__":

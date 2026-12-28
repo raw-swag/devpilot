@@ -15,6 +15,7 @@ from openai import (
     APIStatusError,
     APITimeoutError,
     AuthenticationError,
+    RateLimitError,
 )
 
 from devpilot.config import Settings
@@ -24,6 +25,7 @@ from devpilot.providers import (
     ProviderAPIError,
     ProviderAuthError,
     ProviderConnectionError,
+    ProviderRateLimitError,
     ProviderTimeoutError,
 )
 
@@ -200,6 +202,78 @@ class TestAMDTokenLabProvider(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 500)
         self.assertNotIn(secret, str(ctx.exception))
         self.assertIn("***", str(ctx.exception))
+
+    def test_rate_limit_maps_to_provider_rate_limit_error(self) -> None:
+        settings = Settings(amd_token="secret-test-token")
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = RateLimitError(
+            "Too many requests",
+            response=_dummy_response(429),
+            body=None,
+        )
+
+        provider = AMDTokenLabProvider(settings=settings, client=mock_client)
+        with self.assertRaises(ProviderRateLimitError) as ctx:
+            provider.chat_completion([{"role": "user", "content": "hi"}])
+
+        self.assertEqual(ctx.exception.status_code, 429)
+
+    def test_empty_non_streaming_content_raises_api_error(self) -> None:
+        settings = Settings(amd_token="secret-test-token")
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            model="Qwen4-35B-A3B",
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="   "),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+        )
+
+        provider = AMDTokenLabProvider(settings=settings, client=mock_client)
+        with self.assertRaises(ProviderAPIError):
+            provider.chat_completion([{"role": "user", "content": "hi"}])
+
+    def test_stream_chat_completion_yields_chunks_and_closes_stream(self) -> None:
+        settings = Settings(amd_token="secret-test-token", amd_model="Qwen4-35B-A3B")
+        stream_mock = MagicMock()
+        stream_mock.__iter__.return_value = iter(
+            [
+                SimpleNamespace(choices=[]),
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=None))]),
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello "))]),
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="AMD!"))]),
+            ]
+        )
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = stream_mock
+
+        provider = AMDTokenLabProvider(settings=settings, client=mock_client)
+        chunks = list(provider.stream_chat_completion([{"role": "user", "content": "hi"}]))
+
+        self.assertEqual(chunks, ["Hello ", "AMD!"])
+        stream_mock.close.assert_called_once_with()
+        mock_client.chat.completions.create.assert_called_once_with(
+            model="Qwen4-35B-A3B",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+        )
+
+    def test_stream_chat_completion_empty_stream_raises_api_error(self) -> None:
+        settings = Settings(amd_token="secret-test-token")
+        stream_mock = MagicMock()
+        stream_mock.__iter__.return_value = iter(
+            [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=""))])]
+        )
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = stream_mock
+
+        provider = AMDTokenLabProvider(settings=settings, client=mock_client)
+        with self.assertRaises(ProviderAPIError):
+            list(provider.stream_chat_completion([{"role": "user", "content": "hi"}]))
+        stream_mock.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

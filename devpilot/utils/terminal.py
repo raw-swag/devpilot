@@ -13,9 +13,11 @@ from rich.text import Text
 
 from devpilot import __display_name__, __version__
 from devpilot.agents.review import ReviewPackage
+from devpilot.core.proposals import PendingProposal
 from devpilot.providers.base import ChatMessage, ModelInfo
 from devpilot.repository.discovery import DiscoveryResult
 from devpilot.repository.git_ops import GitStatusSummary
+from devpilot.repository.patches import PatchApplyResult
 from devpilot.repository.safety import RepositoryRoot
 from devpilot.repository.search import SearchResponse
 from devpilot.tools.registry import CheckRegistry
@@ -52,7 +54,10 @@ def render_welcome_banner(
         body.append("Repository: ", style="bold")
         body.append(f"{repo_root} (context: {repo_state})\n", style="dim")
     body.append("Commands: ", style="bold")
-    body.append("/help, /model, /repo, /review, /check, /history, /clear, /exit", style="green")
+    body.append(
+        "/help, /model, /repo, /review, /edit, /diff, /apply, /discard, /check, /history, /clear, /exit",
+        style="green",
+    )
 
     console.print(
         Panel(
@@ -80,6 +85,10 @@ def render_help(console: Console) -> None:
     table.add_row("/repo search QUERY", "Search eligible files for text or symbols")
     table.add_row("/repo on | off", "Enable or disable repository context for chat turns")
     table.add_row("/review", "Advisory read-only AI code review of uncommitted Git changes")
+    table.add_row("/edit INSTRUCTION", "Propose a locally validated code edit (does not write files)")
+    table.add_row("/diff", "Preview the locally generated unified diff for the pending proposal")
+    table.add_row("/apply PROPOSAL_ID", "Revalidate and apply the exact pending proposal after confirmation")
+    table.add_row("/discard", "Discard the pending edit proposal without modifying any files")
     table.add_row("/check", "List allowlisted quality checks supported by this repository")
     table.add_row("/check CHECK_ID", "Explicitly run a single allowlisted quality check")
     table.add_row("/history", "Display the current session conversation history")
@@ -367,3 +376,157 @@ def render_check_result(console: Console, result: CheckResult) -> None:
         body.append("\nNote: Output was truncated to safety bounds.", style="yellow")
 
     console.print(Panel(body, title="[bold]Quality Check Result[/bold]", expand=False))
+
+
+def render_edit_proposal_summary(console: Console, proposal: PendingProposal) -> None:
+    """Render a sanitized summary of a newly validated, unapplied edit proposal."""
+    body = Text()
+    body.append("Proposal ID: ", style="bold")
+    body.append(f"{sanitize_terminal_text(proposal.proposal_id)}\n", style="bold cyan")
+    body.append("Status: ", style="bold")
+    body.append("Pending approval (NOT applied — no files modified)\n", style="yellow")
+    body.append("Model: ", style="bold")
+    body.append(f"{sanitize_terminal_text(proposal.model)}\n")
+    body.append("Target file(s): ", style="bold")
+    body.append(
+        f"{', '.join(sanitize_terminal_text(path) for path in proposal.target_paths)}\n",
+        style="cyan",
+    )
+    body.append("Changes: ", style="bold")
+    body.append(
+        f"{proposal.total_operations} operation(s), "
+        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines\n"
+    )
+    body.append("Summary: ", style="bold")
+    body.append(f"{sanitize_terminal_text(proposal.summary)}\n")
+
+    for change in proposal.changes:
+        for idx, op in enumerate(change.operations, start=1):
+            body.append(
+                f"  [{idx}] {sanitize_terminal_text(op.path)}: "
+                f"{sanitize_terminal_text(op.reason)}\n",
+                style="dim",
+            )
+
+    if proposal.notes:
+        body.append("Notes:\n", style="bold")
+        for note in proposal.notes:
+            body.append(f"  - {sanitize_terminal_text(note)}\n", style="dim")
+
+    body.append("\nNext steps:\n", style="bold")
+    body.append("  /diff", style="cyan")
+    body.append("  (preview full unified diff)\n")
+    body.append(f"  /apply {sanitize_terminal_text(proposal.proposal_id)}", style="green")
+    body.append("  (explicit confirmation required)\n")
+    body.append("  /discard", style="yellow")
+    body.append("  (cancel without modifying files)")
+
+    console.print(Panel(body, title="[bold]Edit Proposal Created[/bold]", expand=False))
+
+
+def render_diff_preview(
+    console: Console,
+    proposal: PendingProposal,
+    *,
+    validation_ok: bool,
+    validation_status: str,
+) -> None:
+    """Render the locally generated unified diff safely without Rich markup injection."""
+    header = Text()
+    header.append("Proposal ID: ", style="bold")
+    header.append(f"{sanitize_terminal_text(proposal.proposal_id)}\n", style="bold cyan")
+    header.append("Applied: ", style="bold")
+    header.append("NO (preview only — no repository files have been modified)\n", style="yellow")
+    header.append("Validation status: ", style="bold")
+    header.append(
+        f"{sanitize_terminal_text(validation_status)}\n",
+        style="green" if validation_ok else "bold red",
+    )
+    header.append("Target file(s): ", style="bold")
+    header.append(
+        f"{', '.join(sanitize_terminal_text(path) for path in proposal.target_paths)}\n",
+        style="cyan",
+    )
+    header.append("Change counts: ", style="bold")
+    header.append(
+        f"{proposal.total_operations} operation(s), "
+        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines\n"
+    )
+    header.append("Summary: ", style="bold")
+    header.append(f"{sanitize_terminal_text(proposal.summary)}")
+
+    console.print(Panel(header, title="[bold]Pending Diff Preview (Not Applied)[/bold]", expand=False))
+
+    for change in proposal.changes:
+        safe_diff = sanitize_terminal_text(change.unified_diff)
+        if not safe_diff:
+            render_info(
+                console,
+                f"No textual diff generated for {sanitize_terminal_text(change.relative_path)}.",
+            )
+            continue
+
+        for raw_line in safe_diff.splitlines():
+            line_text = Text()
+            if raw_line.startswith("+++") or raw_line.startswith("---"):
+                line_text.append(raw_line, style="bold")
+            elif raw_line.startswith("@@"):
+                line_text.append(raw_line, style="cyan")
+            elif raw_line.startswith("+"):
+                line_text.append(raw_line, style="green")
+            elif raw_line.startswith("-"):
+                line_text.append(raw_line, style="red")
+            else:
+                line_text.append(raw_line)
+            console.print(line_text)
+
+        if change.diff_truncated:
+            render_info(
+                console,
+                "Warning: Diff preview was truncated to safety bounds; not all diff lines are shown.",
+            )
+
+
+def render_apply_confirmation_summary(console: Console, proposal: PendingProposal) -> None:
+    """Render a concise pre-confirmation summary before prompting for exact approval."""
+    body = Text()
+    body.append("Proposal ID: ", style="bold")
+    body.append(f"{sanitize_terminal_text(proposal.proposal_id)}\n", style="bold cyan")
+    body.append("Target file(s): ", style="bold")
+    body.append(
+        f"{', '.join(sanitize_terminal_text(path) for path in proposal.target_paths)}\n",
+        style="cyan",
+    )
+    body.append("Changes: ", style="bold")
+    body.append(
+        f"{proposal.total_operations} operation(s), "
+        f"+{proposal.total_added_lines} / -{proposal.total_removed_lines} lines\n"
+    )
+    body.append("Summary: ", style="bold")
+    body.append(f"{sanitize_terminal_text(proposal.summary)}\n")
+    body.append("Required confirmation: ", style="bold")
+    body.append(f"APPLY {sanitize_terminal_text(proposal.proposal_id)}", style="bold yellow")
+
+    console.print(Panel(body, title="[bold]Confirm Edit Application[/bold]", expand=False))
+
+
+def render_apply_result(console: Console, result: PatchApplyResult) -> None:
+    """Render verified post-write application results and manual next steps."""
+    body = Text()
+    body.append("Applied Proposal: ", style="bold")
+    body.append(f"{sanitize_terminal_text(result.proposal_id)}\n", style="bold green")
+    for outcome in result.outcomes:
+        body.append("Modified file: ", style="bold")
+        body.append(f"{sanitize_terminal_text(outcome.relative_path)}\n", style="cyan")
+        body.append("Line delta: ", style="bold")
+        body.append(f"+{outcome.added_lines} / -{outcome.removed_lines} lines | ")
+        body.append(f"Size: {outcome.size_bytes_after} bytes\n")
+        body.append("SHA-256 verified: ", style="bold")
+        body.append(f"{outcome.sha256_before[:12]} -> {outcome.sha256_after[:12]}\n", style="dim")
+
+    body.append(
+        "\nVerification: No checks or Git commands were run automatically. "
+        "Run /review or /check tests to verify your changes.",
+        style="yellow",
+    )
+    console.print(Panel(body, title="[bold]Edit Applied & Verified[/bold]", expand=False))

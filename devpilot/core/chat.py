@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from devpilot.core.conversation import Conversation
+from devpilot.core.proposals import ProposalManager
 from devpilot.providers.base import (
     BaseProvider,
     ChatMessage,
@@ -64,6 +65,7 @@ class ChatSession:
         conversation: Optional[Conversation] = None,
         repo_service: Optional[RepositoryContextService] = None,
         repo_context_enabled: bool = False,
+        proposal_manager: Optional[ProposalManager] = None,
     ) -> None:
         cleaned_model = active_model.strip()
         if not cleaned_model:
@@ -74,6 +76,9 @@ class ChatSession:
         self.conversation = conversation if conversation is not None else Conversation()
         self.repo_service = repo_service
         self.repo_context_enabled = bool(repo_context_enabled and repo_service is not None)
+        self.proposal_manager = (
+            proposal_manager if proposal_manager is not None else ProposalManager()
+        )
         self._cached_models: Optional[list[ModelInfo]] = None
 
     def enable_repo_context(self) -> None:

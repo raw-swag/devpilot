@@ -10,7 +10,12 @@ from rich.console import Console
 from rich.text import Text
 
 from devpilot import __app_name__, __display_name__, __version__
-from devpilot.agents import prepare_review_package, run_review
+from devpilot.agents import (
+    EmptyEditProposalError,
+    generate_edit_proposal,
+    prepare_review_package,
+    run_review,
+)
 from devpilot.config import (
     ConfigurationError,
     DEFAULT_REVIEW_TIMEOUT_SECONDS,
@@ -19,15 +24,22 @@ from devpilot.config import (
 from devpilot.core import (
     ChatSession,
     ModelValidationError,
+    ProposalConfirmationError,
+    ProposalError,
+    ProposalExistsError,
+    ProposalNotFoundError,
     SlashCommand,
     parse_repo_subcommand,
     parse_slash_command,
 )
 from devpilot.providers import AMDTokenLabProvider, ProviderError
 from devpilot.repository import (
+    PatchApplicationError,
+    PatchValidationError,
     RepositoryContextService,
     RepositoryError,
     RepositoryRoot,
+    StaleProposalError,
     inspect_git_status,
     resolve_repository_root,
     search_repository,
@@ -40,8 +52,12 @@ from devpilot.tools import (
     run_allowlisted_check,
 )
 from devpilot.utils import (
+    render_apply_confirmation_summary,
+    render_apply_result,
     render_check_list,
     render_check_result,
+    render_diff_preview,
+    render_edit_proposal_summary,
     render_error,
     render_git_status,
     render_help,
@@ -324,6 +340,176 @@ def _handle_check_command(
     render_check_result(console, result)
 
 
+def _handle_edit_command(
+    arg: Optional[str],
+    session: ChatSession,
+    repo_root: Optional[RepositoryRoot],
+) -> None:
+    """Generate and locally validate a structured edit proposal without writing files."""
+    if session.repo_service is None or repo_root is None:
+        render_error(error_console, "No repository is selected for this session.")
+        return
+
+    if session.proposal_manager.has_pending:
+        pending = session.proposal_manager.require_pending()
+        render_error(
+            error_console,
+            f"Pending proposal '{pending.proposal_id}' already exists for "
+            f"{', '.join(pending.target_paths)}. Inspect it with /diff, apply it with "
+            f"/apply {pending.proposal_id}, or discard it with /discard first.",
+        )
+        return
+
+    if arg is None or not arg.strip():
+        render_error(error_console, "Usage: /edit INSTRUCTION")
+        return
+
+    try:
+        with console.status("[bold green]Generating edit proposal...[/bold green]", spinner="dots"):
+            proposal = generate_edit_proposal(
+                session.provider,
+                session.repo_service,
+                model=session.active_model,
+                instruction=arg,
+            )
+    except EmptyEditProposalError as exc:
+        render_info(
+            console,
+            "No edit proposal was created: "
+            + sanitize_terminal_text(exc.summary or str(exc)),
+        )
+        for note in exc.notes:
+            line = Text("  - ")
+            line.append(sanitize_terminal_text(note))
+            console.print(line)
+        return
+    except (PatchValidationError, ProviderError, RepositoryError, ValueError) as exc:
+        render_error(error_console, sanitize_terminal_text(str(exc)))
+        return
+
+    try:
+        session.proposal_manager.set_pending(proposal)
+    except ProposalExistsError as exc:
+        render_error(error_console, sanitize_terminal_text(str(exc)))
+        return
+
+    render_edit_proposal_summary(console, proposal)
+
+
+def _handle_diff_command(session: ChatSession) -> None:
+    """Render the locally generated unified diff for the pending proposal (preview-only)."""
+    try:
+        pending = session.proposal_manager.require_pending()
+    except ProposalNotFoundError as exc:
+        render_info(console, str(exc))
+        return
+
+    validation_ok, validation_status = session.proposal_manager.check_validation_status()
+    render_diff_preview(
+        console,
+        pending,
+        validation_ok=validation_ok,
+        validation_status=validation_status,
+    )
+
+
+def _handle_apply_command(
+    arg: Optional[str],
+    session: ChatSession,
+    repo_root: Optional[RepositoryRoot],
+) -> None:
+    """Revalidate and apply the exact pending proposal after explicit ID confirmation."""
+    if session.repo_service is None or repo_root is None:
+        render_error(error_console, "No repository is selected for this session.")
+        return
+
+    if arg is None or not arg.strip():
+        pending = session.proposal_manager.pending
+        if pending is not None:
+            render_error(
+                error_console,
+                f"Proposal ID is required. Usage: /apply {pending.proposal_id}",
+            )
+        else:
+            render_error(error_console, "Usage: /apply PROPOSAL_ID")
+        return
+
+    try:
+        pending = session.proposal_manager.get_matching_pending(arg.strip())
+    except ProposalNotFoundError as exc:
+        render_error(error_console, sanitize_terminal_text(str(exc)))
+        return
+
+    validation_ok, validation_status = session.proposal_manager.check_validation_status()
+    if not validation_ok:
+        # Invalidate stale/invalid proposal so it cannot be applied later.
+        session.proposal_manager.discard()
+        render_error(
+            error_console,
+            f"{sanitize_terminal_text(validation_status)} "
+            "Pending proposal has been invalidated; run /edit to generate a fresh proposal.",
+        )
+        return
+
+    render_apply_confirmation_summary(console, pending)
+    try:
+        confirmation = console.input(
+            f"[bold yellow]Type 'APPLY {pending.proposal_id}' to confirm (anything else cancels): [/bold yellow]"
+        )
+    except (KeyboardInterrupt, EOFError):
+        console.print()
+        render_info(console, "Apply cancelled; no files were modified.")
+        return
+
+    try:
+        result = session.proposal_manager.apply_pending(pending.proposal_id, confirmation)
+    except ProposalConfirmationError as exc:
+        render_info(console, sanitize_terminal_text(str(exc)))
+        return
+    except StaleProposalError as exc:
+        render_error(
+            error_console,
+            f"{sanitize_terminal_text(str(exc))} "
+            "Pending proposal has been invalidated; run /edit to generate a fresh proposal.",
+        )
+        return
+    except (PatchValidationError, ProposalError) as exc:
+        render_error(error_console, sanitize_terminal_text(str(exc)))
+        return
+    except PatchApplicationError as exc:
+        changed = ", ".join(exc.changed_files) if exc.changed_files else "none"
+        if exc.rollback_attempted:
+            rb_note = (
+                "Rollback succeeded and restored original file contents."
+                if exc.rollback_succeeded
+                else "Rollback failed or could not be verified; inspect files manually."
+            )
+        else:
+            rb_note = "Original files were not modified."
+        render_error(
+            error_console,
+            f"{sanitize_terminal_text(str(exc))} Affected files: {changed}. {rb_note}",
+        )
+        return
+
+    render_apply_result(console, result)
+
+
+def _handle_discard_command(session: ChatSession) -> None:
+    """Discard the pending edit proposal without modifying any repository files."""
+    try:
+        discarded = session.proposal_manager.discard()
+    except ProposalNotFoundError:
+        render_info(console, "No pending edit proposal to discard.")
+        return
+
+    render_info(
+        console,
+        f"Discarded pending proposal {discarded.proposal_id} "
+        f"({', '.join(discarded.target_paths)}). No files were modified.",
+    )
+
+
 def _handle_slash_command(
     command: SlashCommand,
     session: ChatSession,
@@ -375,6 +561,22 @@ def _handle_slash_command(
 
     if command.name == "/check":
         _handle_check_command(command.arg, repo_root, check_registry)
+        return True
+
+    if command.name == "/edit":
+        _handle_edit_command(command.arg, session, repo_root)
+        return True
+
+    if command.name == "/diff":
+        _handle_diff_command(session)
+        return True
+
+    if command.name == "/apply":
+        _handle_apply_command(command.arg, session, repo_root)
+        return True
+
+    if command.name == "/discard":
+        _handle_discard_command(session)
         return True
 
     if command.name == "/model":

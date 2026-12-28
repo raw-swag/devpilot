@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +14,9 @@ from devpilot import __display_name__, __version__
 from devpilot.config import Settings
 from devpilot.main import app
 from devpilot.providers import (
+    ChatResponse,
     ModelInfo,
+    ProviderAPIError,
     ProviderAuthError,
     ProviderConnectionError,
     ProviderTimeoutError,
@@ -402,6 +405,206 @@ class TestCLI(unittest.TestCase):
             mock_provider.stream_chat_completion.call_args.kwargs["timeout"],
             90.0,
         )
+
+    def test_chat_edit_diff_apply_exact_workflow_and_security_controls(self) -> None:
+        secret = "cli-secret-token-123"
+        mock_settings = Settings(amd_token=secret, amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.return_value = ChatResponse(
+            model="Qwen4-35B-A3B",
+            content=json.dumps(
+                {
+                    "summary": "Update greeting [bold red]safely[/bold red]\x1b[31m",
+                    "operations": [
+                        {
+                            "path": "app.py",
+                            "old_text": "return 'hi'",
+                            "new_text": "return 'hello'",
+                            "reason": "Polite greeting",
+                        }
+                    ],
+                    "notes": ["Safe single-file edit"],
+                }
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            target = root / "app.py"
+            target.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+
+            scripted = "\n".join(
+                [
+                    "/help",
+                    "/diff",
+                    "/edit Update greeting in app.py",
+                    "/edit Second edit should be blocked",
+                    "/diff",
+                    "/apply wrongid1",
+                    "/apply fixed123",
+                    "yes",
+                    "/apply fixed123",
+                    "APPLY fixed123",
+                    "/history",
+                    "/exit",
+                ]
+            ) + "\n"
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch("devpilot.core.proposals.generate_proposal_id", return_value="fixed123"),
+                patch("devpilot.main.run_allowlisted_check") as mock_check,
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input=scripted,
+                )
+
+            normalized_out = " ".join(result.output.split())
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("/edit INSTRUCTION", result.output)
+            self.assertIn("/diff", result.output)
+            self.assertIn("/apply PROPOSAL_ID", result.output)
+            self.assertIn("/discard", result.output)
+            self.assertIn("No pending edit proposal", normalized_out)
+            self.assertIn("Pending proposal 'fixed123' already exists", normalized_out)
+            self.assertIn("preview only", normalized_out)
+            self.assertIn("[bold red]safely[/bold red]", normalized_out)
+            self.assertNotIn("\x1b[31m", result.output)
+            self.assertIn("does not match active pending proposal", normalized_out)
+            self.assertIn("Apply cancelled; no files were modified", normalized_out)
+            self.assertIn("Edit Applied & Verified", normalized_out)
+            self.assertIn("No messages in the current session yet", normalized_out)
+            self.assertNotIn(secret, result.output)
+            self.assertEqual(target.read_text(encoding="utf-8"), "def greet():\n    return 'hello'\n")
+            # Provider only called once (second /edit blocked before LLM call); no checks auto-run.
+            mock_provider.chat_completion.assert_called_once()
+            mock_check.assert_not_called()
+
+    def test_chat_discard_ctrl_c_staleness_and_provider_error_leave_files_unchanged(self) -> None:
+        mock_settings = Settings(amd_token="cli-secret-token-123", amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.side_effect = [
+            ProviderAPIError("Service unavailable", status_code=503),
+            ChatResponse(
+                model="Qwen4-35B-A3B",
+                content=json.dumps(
+                    {
+                        "summary": "Change val",
+                        "operations": [
+                            {
+                                "path": "app.py",
+                                "old_text": "VAL = 1",
+                                "new_text": "VAL = 2",
+                                "reason": "Bump",
+                            }
+                        ],
+                    }
+                ),
+            ),
+            ChatResponse(
+                model="Qwen4-35B-A3B",
+                content=json.dumps(
+                    {
+                        "summary": "Change val again",
+                        "operations": [
+                            {
+                                "path": "app.py",
+                                "old_text": "VAL = 1",
+                                "new_text": "VAL = 3",
+                                "reason": "Bump to 3",
+                            }
+                        ],
+                    }
+                ),
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            target = root / "app.py"
+            target.write_text("VAL = 1\n", encoding="utf-8")
+
+            # 1) Provider 503 error -> no proposal; 2) /edit -> /discard; 3) /edit -> EOF on /apply confirmation.
+            scripted = "\n".join(
+                [
+                    "/edit Bump VAL",
+                    "/edit Bump VAL",
+                    "/discard",
+                    "/edit Bump VAL to 3",
+                    "/apply prop0002",
+                ]
+            ) + "\n"
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch(
+                    "devpilot.core.proposals.generate_proposal_id",
+                    side_effect=["prop0001", "prop0002"],
+                ),
+            ):
+                result = self.runner.invoke(
+                    app,
+                    ["chat", "--repo", str(root)],
+                    input=scripted,
+                )
+
+            normalized_out = " ".join(result.output.split())
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("Service unavailable", normalized_out)
+            self.assertIn("Discarded pending proposal prop0001", normalized_out)
+            self.assertIn("Apply cancelled; no files were modified", normalized_out)
+            self.assertEqual(target.read_text(encoding="utf-8"), "VAL = 1\n")
+
+    def test_chat_apply_detects_stale_file_and_invalidates_proposal(self) -> None:
+        mock_settings = Settings(amd_token="cli-secret-token-123", amd_model="Qwen4-35B-A3B")
+        mock_provider = MagicMock()
+        mock_provider.chat_completion.return_value = ChatResponse(
+            model="Qwen4-35B-A3B",
+            content=json.dumps(
+                {
+                    "summary": "Change val",
+                    "operations": [
+                        {
+                            "path": "app.py",
+                            "old_text": "VAL = 1",
+                            "new_text": "VAL = 2",
+                            "reason": "Bump",
+                        }
+                    ],
+                }
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            target = root / "app.py"
+            target.write_text("VAL = 1\n", encoding="utf-8")
+
+            inputs = iter(["/edit Bump VAL", "/apply stale001", "/exit"])
+
+            def fake_input(_prompt: str = "") -> str:
+                val = next(inputs)
+                if val == "/apply stale001":
+                    # Simulate external modification before /apply runs.
+                    target.write_text("VAL = 999\n", encoding="utf-8")
+                return val
+
+            with (
+                patch("devpilot.main.load_settings", return_value=mock_settings),
+                patch("devpilot.main.AMDTokenLabProvider", return_value=mock_provider),
+                patch("devpilot.core.proposals.generate_proposal_id", return_value="stale001"),
+                patch("devpilot.main.console.input", side_effect=fake_input),
+            ):
+                result = self.runner.invoke(app, ["chat", "--repo", str(root)])
+
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("STALE", result.output)
+            self.assertIn("invalidated", result.output)
+            self.assertEqual(target.read_text(encoding="utf-8"), "VAL = 999\n")
 
 
 if __name__ == "__main__":

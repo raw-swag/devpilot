@@ -37,6 +37,7 @@ DevPilotAMD/
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── conversation.py  # In-memory session history and bounding
+│   │   ├── proposals.py     # In-memory edit proposal lifecycle and explicit approval
 │   │   └── chat.py          # Chat orchestration, slash commands, model switching
 │   ├── providers/
 │   │   ├── __init__.py
@@ -44,6 +45,7 @@ DevPilotAMD/
 │   │   └── amd.py        # AMD Token Lab OpenAI-compatible provider client
 │   ├── agents/
 │   │   ├── __init__.py
+│   │   ├── edit.py       # Structured JSON edit proposal generator (no disk writes)
 │   │   └── review.py     # Advisory read-only AI code review workflow
 │   ├── tools/
 │   │   ├── __init__.py
@@ -56,6 +58,7 @@ DevPilotAMD/
 │   │   ├── discovery.py  # Bounded file discovery and source reading
 │   │   ├── search.py     # Literal text and lightweight symbol search
 │   │   ├── git_ops.py    # Read-only Git status and diff inspection
+│   │   ├── patches.py    # Local patch validation, difflib preview, and atomic apply
 │   │   └── context.py    # Repository context ranking and untrusted framing
 │   └── utils/
 │       ├── __init__.py
@@ -154,6 +157,10 @@ Streaming responses are enabled by default using AMD Token Lab's OpenAI-compatib
 | `/repo on` | Enable bounded local repository context for subsequent questions |
 | `/repo off` | Disable repository context for subsequent questions |
 | `/review` | Run an advisory, read-only AI code review of uncommitted Git changes |
+| `/edit INSTRUCTION` | Propose a locally validated code edit in memory (never writes files directly) |
+| `/diff` | Preview the locally generated unified diff for the pending proposal |
+| `/apply PROPOSAL_ID` | Revalidate and apply the pending proposal after typing `APPLY PROPOSAL_ID` |
+| `/discard` | Discard the pending edit proposal without modifying any files |
 | `/check` | List allowlisted local quality checks enabled for this repository |
 | `/check CHECK_ID` | Explicitly run an allowlisted quality check (for example, `/check tests`) |
 | `/exit` | Exit the chat session (also supports `Ctrl+C` and `EOF`) |
@@ -205,13 +212,46 @@ You> /check
 You> /check tests
 ```
 
+### Safe Code Editing, Diff Preview, & Explicit Approval (`/edit`, `/diff`, `/apply`, `/discard`)
+
+DevPilot AMD implements a strict proposal-and-approval editing workflow. **The AI model never writes files directly or executes commands**—it only proposes structured JSON text replacements, while deterministic local code validates paths, matches exact source text, generates a unified diff, and writes only after explicit user confirmation.
+
+#### Workflow & Confirmation
+
+1. **`/edit <instruction>`**: Gathers bounded untrusted repository context, asks the active AMD Token Lab model for a raw JSON proposal, validates every rule locally, and stores at most one pending proposal **in memory only** (never in conversation history and never persisted to disk). Creating a new proposal is blocked while one is already pending—`/discard` or `/apply` it first.
+2. **`/diff`**: Displays the locally generated (`difflib`) unified diff, proposal ID, target file, `+`/`-` line counts, and live validation status without modifying any files. Output is bounded (`300` lines / `10,000` chars max) with an explicit truncation notice if exceeded, and sanitized against Rich markup and ANSI/control-sequence injection.
+3. **`/apply <proposal-id>`**: Requires the exact pending proposal ID, displays a concise confirmation summary, and requires you to type the exact phrase `APPLY <proposal-id>`. Empty input, `yes`, wrong phrases, wrong IDs, `Ctrl+C`, or `EOF` cancel with zero filesystem changes.
+4. **`/discard`**: Discards the pending proposal immediately without touching any repository files.
+
+#### Write Policy, Limits, & Integrity Guarantees
+
+- **Supported file types (strict allowlist):** Existing regular UTF-8 files (with or without UTF-8 BOM) with extensions `.py`, `.md`, `.toml`, `.yaml`, `.yml`, `.json`, `.txt`, `.ini`, and `.cfg`.
+- **Prohibited paths & operations:**
+  - No file creation, deletion, renaming, moving, or directory creation.
+  - Rejects `.env` and all `.env.*` files (including `.env.example`), private keys, certificates, credentials/secret files, embedded private key markers, binaries, symlinks, Windows junctions/reparse points, `.git/`, `.venv/`, `node_modules/`, build/cache directories, `.gitignore`-matched paths, and files outside the verified repository root.
+  - Rejects dependency manifests and lockfiles (`requirements.txt`, `requirements-*.txt`, `constraints.txt`, `poetry.lock`, `uv.lock`, `package-lock.json`, `package.json`, `yarn.lock`, `pnpm-lock.yaml`, `*.lock`).
+  - Rejects mixed LF/CRLF files or standalone CR line endings so line endings are never silently normalized; preserves uniform LF or CRLF and UTF-8 BOM byte-for-byte.
+- **Exact replacement & single-file scope:** Task 06 supports **1 target file per proposal** (`max_operations_per_proposal = 8`). Each `old_text` must match **exactly once** in the target file; missing, empty, or ambiguous matches and overlapping operations are rejected.
+- **Size & diff bounds (`PatchLimits`):** `128 KB` max target/resulting file size, `4,000` chars max `old_text`, `6,000` chars max `new_text`, `12,000` chars max total proposal size, `24,000` chars max raw model response, and `300` lines / `10,000` chars max diff preview.
+- **Stale proposal protection:** Target canonical path, size, encoding/BOM/newline metadata, and SHA-256 hash are recorded at proposal creation and revalidated immediately before writing. If the target file changed on disk (or became a symlink/disallowed file), `/apply` rejects and invalidates the stale proposal instead of rebasing it.
+- **Atomic application & rollback:** Writes prepared bytes to a temporary file in the same directory, preserves file mode bits where supported, atomically replaces via `os.replace`, and re-reads the target file to verify its post-write SHA-256 hash. Because Task 06 targets one file per proposal, cross-file partial states cannot occur; if post-write hash verification detects an unexpected mismatch, DevPilot attempts an atomic rollback from captured original bytes and reports whether rollback succeeded.
+- **No automatic side effects:** Applying an edit never runs `/check`, never stages/commits/pushes via Git, and never auto-applies `/review` findings. AI-generated edits are advisory proposals and may be incomplete or incorrect—always inspect `/diff` and verify with `/check tests` manually.
+
+```text
+You> /edit Update DEFAULT_TIMEOUT_SECONDS docstring in devpilot/providers/amd.py
+You> /diff
+You> /apply a1b2c3d4
+APPLY a1b2c3d4
+You> /check tests
+```
+
 #### Conversation History & Limitations
 
 - Session history is held in memory only for the duration of the CLI session (nothing is written to disk).
 - A system instruction is preserved at the start of every request while user and assistant turns are kept in chronological order.
 - To prevent unbounded context growth, visible history is capped at the most recent 20 messages (`DEFAULT_MAX_HISTORY_MESSAGES`), keeping user/assistant turn alignment intact.
 - Model switching validates against models returned by AMD Token Lab's `/v1/models` endpoint (cached once per session).
-- Current limitations: no persistent chat storage, repository indexing, RAG, code execution, file editing, or autonomous agents yet.
+- Current limitations: no persistent chat storage, repository indexing, RAG, multi-file transactional edits, or autonomous agents yet.
 
 #### Example Terminal Session
 
@@ -262,5 +302,6 @@ pytest
 - [x] Interactive AI coding chat (`chat` command with history, streaming, and slash commands)
 - [x] Safe read-only repository understanding (`/repo` inspection, search, Git status, and opt-in context)
 - [x] Read-only AI code review (`/review`) and allowlisted quality-check runner (`/check`)
+- [x] Safe single-file code editing with local validation, diff preview, and explicit approval (`/edit`, `/diff`, `/apply`, `/discard`)
 - [x] Offline unit and CLI test suite
-- [ ] File editing, RAG/embeddings, and multi-step autonomous workflows
+- [ ] Multi-file edits, file creation/deletion, RAG/embeddings, and multi-step autonomous workflows
